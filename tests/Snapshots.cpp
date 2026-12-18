@@ -3,6 +3,7 @@
 #include "PluginEditor.h"
 #include "ui/Strip.h"
 #include "Signals.h"
+#include <st_shell/testing/st_test_app.h>
 
 using namespace stdn;
 
@@ -128,5 +129,5 @@ int runSnapshots (int argc, char** argv)
     juce::StringArray args (argv + 1, argc - 1);
     snapshotDir = juce::File::getCurrentWorkingDirectory().getChildFile (args[args.indexOf ("--snapshot") + 1]);
     juce::JUCEApplicationBase::createInstance = &createSnapshotApp;
-    return juce::JUCEApplicationBase::main (argc, (const char**) argv);
+    return st::runTestApp (argc, argv);
 }
