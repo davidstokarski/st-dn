@@ -1,0 +1,48 @@
+# Builds, tests and packages the Windows VST3. Download: the run's "windows-vst3" artifact.
+# What it runs: st-shell/scripts/build-windows.ps1 (unit tests, editor snapshots, a DAW-style host test, pluginval).
+name: Windows
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  vst3:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: st-dn
+      - name: Find the matching st-shell branch
+        id: shell
+        shell: bash
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if git ls-remote --exit-code --heads https://github.com/davidstokarski/st-shell.git "refs/heads/$BRANCH" > /dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        with:
+          repository: davidstokarski/st-shell
+          ref: ${{ steps.shell.outputs.ref }}
+          path: st-shell
+      - name: Build, test and package
+        shell: pwsh
+        run: ./st-shell/scripts/build-windows.ps1 -Plugin st-dn -Tests StDnPluginTests
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-vst3
+          path: st-dn/dist/*.zip
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results
+          path: st-dn/dist/test-results
