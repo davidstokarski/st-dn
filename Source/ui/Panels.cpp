@@ -17,9 +17,15 @@ void PanelKnob::place (juce::Point<float> middle)
     constexpr int width = 76;
     const int top = (int) std::floor (middle.y - radius - 2.0f), x = juce::roundToInt (middle.x) - width / 2;
     centre = middle - juce::Point<int> (x, top).toFloat();
-    // st::Knob opens its text field over the lowest 20 px: the caption's line is in the middle of them
-    setBounds (x, top, width, juce::roundToInt (centre.y + captionDrop - u (4.5f) + 10.0f));
+    setBounds (x, top, width, (int) std::ceil (centre.y + captionDrop + 4.0f));
     repaint();
+}
+
+void PanelKnob::childBoundsChanged (juce::Component* child)
+{
+    // the text field for typing a value opens over the caption, clear of the bar's edge
+    const auto field = juce::Rectangle<int> (58, 16).withCentre ({ juce::roundToInt (centre.x), juce::roundToInt (centre.y + captionDrop - u (5.0f)) });
+    if (child != nullptr && child->getBounds() != field) child->setBounds (field);
 }
 
 void PanelKnob::paint (juce::Graphics& g)

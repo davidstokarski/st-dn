@@ -13,6 +13,7 @@ public:
     /** Puts the middle of the face here (parent coordinates); the caption follows below. */
     void place (juce::Point<float> middle);
     void paint (juce::Graphics&) override;
+    void childBoundsChanged (juce::Component*) override;
 
 private:
     const juce::String caption;

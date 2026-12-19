@@ -16,6 +16,13 @@ void setParam (StDnProcessor& p, const juce::String& id, float plain)
     prm.setValueNotifyingHost (prm.convertTo0to1 (plain));
 }
 
+st::HeaderBar* findHeader (juce::Component& c)
+{
+    if (auto* h = dynamic_cast<st::HeaderBar*> (&c)) return h;
+    for (auto* child : c.getChildren()) if (auto* h = findHeader (*child)) return h;
+    return nullptr;
+}
+
 /** Streams the test DI (looped) with EMI, block by block. */
 struct Feed
 {
@@ -148,6 +155,18 @@ struct SnapshotApp : juce::JUCEApplicationBase
             { .name = "20_line_hover", .stopAt = 5.6, .afterOpen = [point] (StDnEditor& ed) { point (ed.getLevelView(), ed.getLevelView().handleBounds().getCentre()); } },
             { .name = "21_knob_hover", .stopAt = 5.6, .afterOpen = [point] (StDnEditor& ed)
                 { for (auto* k : ed.getKnobs()) point (*k, k->getDialBounds().getCentre()); } },
+            { .name = "25_knob_typing", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed) { ed.getKnobs()[1]->showTextEntry(); } },
+            { .name = "26_undo_history", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed)
+                {
+                    auto& view = ed.getLevelView();
+                    const auto at = view.handleBounds().getCentre();
+                    view.mouseDown (st::testing::mouseEvent (view, at));
+                    view.mouseDrag (st::testing::mouseEvent (view, at.translated (0.0f, 12.0f)));
+                    view.mouseUp (st::testing::mouseEvent (view, at.translated (0.0f, 12.0f)));
+                    juce::Timer::callAfterDelay (150, [safe = juce::Component::SafePointer<st::HeaderBar> (findHeader (ed))] { if (safe != nullptr) safe->showUndoHistory(); });
+                } },
+            { .name = "27_save_prompt", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed)
+                { if (auto* h = findHeader (ed)) st::TextPrompt::show (*h->getParentComponent(), "Save preset", "My guitar", "Save", {}); } },
             { .name = "22_smallest", .stopAt = 5.35, .scale = 0.6f },
             { .name = "23_largest", .stopAt = 5.35, .scale = 2.0f },
             { .name = "24_strength_half", .stopAt = 5.35, .setup = set (ids::strength, 40.0f) },
