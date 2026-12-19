@@ -1,6 +1,7 @@
 // ST DN whole-plugin tests: transparency, zero latency, noise reduction (hum, buzz, hiss, EMI; also behind a high-gain
-// amp), what happens to the guitar, smoothness, the learned profile, stress, state, CPU. --snapshot <dir> renders the
-// editor; --render <in.wav> <out.wav> [id=value ...] processes a file; --demo <dir> writes before / after WAVs.
+// amp), what happens to the guitar, smoothness, the learned profile, stress, state, CPU, sessions of the released version
+// (StateCompat.cpp; alone with --state-compat). --snapshot <dir> renders the editor; --render <in.wav> <out.wav>
+// [id=value ...] processes a file; --demo <dir> writes before / after WAVs.
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Signals.h"
@@ -380,12 +381,15 @@ static int demo (const juce::File& dir)
 }
 
 int runSnapshots (int argc, char** argv);   // Snapshots.cpp
+int runStateCompat (int& numChecks);         // StateCompat.cpp
 
 int main (int argc, char** argv)
 {
     juce::StringArray args (argv + 1, argc - 1);
     if (args.contains ("--snapshot")) return runSnapshots (argc, argv);
     juce::ScopedJuceInitialiser_GUI gui;
+    int compatChecks = 0;
+    if (args.contains ("--state-compat")) return runStateCompat (compatChecks) == 0 ? 0 : 1;
     if (args.contains ("--render")) return render (args);
     if (args.contains ("--demo")) return demo (juce::File::getCurrentWorkingDirectory().getChildFile (args[args.indexOf ("--demo") + 1]));
     testTransparency();
@@ -394,6 +398,7 @@ int main (int argc, char** argv)
     testSmoothness();
     testProfile();
     testStress();
+    failures += runStateCompat (compatChecks);
     std::cout << (failures == 0 ? "ALL PASSED" : juce::String (failures) + " FAILURES") << "\n";
     return failures == 0 ? 0 : 1;
 }
