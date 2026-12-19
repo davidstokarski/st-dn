@@ -24,8 +24,8 @@ StDnProcessor::StDnProcessor()
     refs.bypass.bind (apvts, ids::bypass);
 
     registerFactoryPresets (presets);
-    style::applyTheme();                         // cool graphite with an electric lime accent
-    st::Knob::setDoubleClickEntersValue (true);  // Pro-style: double-click types a value, Cmd-click resets
+    style::applyTheme();                         // graphite, warm white and purple
+    st::Knob::setDoubleClickEntersValue (true);  // the family's way; Cmd-click (Ctrl on Windows) resets
     ab.keepParameters = getSessionParameters();
     presets.keepParameters = getSessionParameters();
 }

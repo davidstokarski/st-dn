@@ -16,7 +16,6 @@ DnStrip::DnStrip (StDnProcessor& p) : proc (p), reader (p.getDenoiser().history,
     {
         auto k = std::make_unique<st::Knob> (proc.param (*id), &proc.undoManager, label);
         k->setSize (st::Knob::Size::small);
-        k->setLook (st::Knob::Look::arc);
         k->setColour (st::Theme::get().accent);
         addAndMakeVisible (*k);
         knobs.push_back (std::move (k));
@@ -41,10 +40,20 @@ void DnStrip::resized()
 void DnStrip::timerCallback()
 {
     const auto peak = reader.peakOfNewest (reader.update());
-    scroll.update (1.0 / 30.0, reader.end(), reader.getFrameRate());
-    reduction += 0.4f * ((proc.isBypassed() ? 0.0f : peak.grDb) - reduction);
-    repaint (historyArea.expanded (2));
-    repaint (nameArea);
+    const double before = scroll.getPosition();
+    const float threshold = proc.getThresholdDb();
+    if (std::abs (scroll.update (1.0 / 30.0, reader.end(), reader.getFrameRate()) - before) > 1.0e-3 || ! juce::exactlyEqual (threshold, shownThreshold))
+        repaint (historyArea.expanded (2));
+    shownThreshold = threshold;
+
+    const bool bypassed = proc.isBypassed();
+    reduction += 0.4f * ((bypassed ? 0.0f : peak.grDb) - reduction);
+    if (const int tenths = reduction < -0.05f ? juce::roundToInt (reduction * 10.0f) : 0; tenths != shownTenths || bypassed != shownBypassed)
+    {
+        shownTenths = tenths;
+        shownBypassed = bypassed;
+        repaint (nameArea);
+    }
 }
 
 void DnStrip::paint (juce::Graphics& g)
@@ -53,42 +62,36 @@ void DnStrip::paint (juce::Graphics& g)
     g.setColour (t.bg1);
     g.fillRect (getLocalBounds());
     const auto name = nameArea.toFloat();
-    g.setGradientFill (juce::ColourGradient (t.displayGlow.withAlpha (0.42f), name.getCentreX(), name.getY() + name.getHeight() * 0.3f,
-                                             t.displayGlow.withAlpha (0.0f), name.getRight() + 10.0f, name.getBottom(), true));
-    g.fillRect (name);
-    st::paint::fadedLine (g, { name.getRight() - 0.5f, 6.0f }, { name.getRight() - 0.5f, (float) getHeight() - 6.0f }, juce::Colours::white.withAlpha (0.08f), 1.0f, 0.3f);
-    st::icons::draw (g, st::icons::Icon::power, powerArea.toFloat().reduced (3.0f), proc.isBypassed() ? t.warning : t.textDim.withAlpha (0.7f), 1.4f);
+    st::icons::draw (g, st::icons::Icon::power, powerArea.toFloat().reduced (3.0f), proc.isBypassed() ? t.warning : t.silkInkQuiet, 1.4f);
 
     auto text = name.withSizeKeepingCentre (name.getWidth() - 8.0f, 34.0f);
-    g.setFont (st::fonts::semibold (13.0f));
-    g.setColour (t.text);
+    g.setFont (st::fonts::semibold (14.0f));
+    g.setColour (style::accentInk (0.2f));
     g.drawText ("Denoise", text.removeFromTop (17.0f), juce::Justification::centred, false);
     g.setFont (st::fonts::semibold (12.0f));
-    g.setColour (reduction < -0.05f ? style::noiseColour() : t.textFaint);
-    g.drawText (st::params::formatDb (reduction, 1, true, false), text, juce::Justification::centred, false);
+    g.setColour (reduction < -0.05f ? style::noiseColour().interpolatedWith (juce::Colours::white, 0.2f) : t.textFaint);
+    g.drawText (st::params::formatDb (reduction < -0.05f ? reduction : 0.0f, 1, true, false), text, juce::Justification::centred, false);
 
+    // the window's display in small: three seconds
     const auto h = historyArea.toFloat();
-    g.setColour (juce::Colours::black.withAlpha (0.3f));
-    g.fillRoundedRectangle (h, 5.0f);
-    constexpr float range = LevelView::rangeDb;
-    auto yOf = [&] (float db) { return juce::jmap (juce::jlimit (-range, 0.0f, db), -range, 0.0f, h.getBottom() - 2.0f, h.getY() + 3.0f); };
-    st::HistoryPaths paths;
-    paths.build (reader, scroll.getPosition(), h.getX() - 2.0f, h.getRight(), 3.0 * reader.getFrameRate() / (double) juce::jmax (1.0f, h.getWidth()),
-                 yOf, [] (float) { return 0.0f; }, h.getBottom(), h.getY());
-    juce::Graphics::ScopedSaveState save (g);
-    juce::Path clip;
-    clip.addRoundedRectangle (h, 5.0f);
-    g.reduceClipRegion (clip);
-    g.setColour (style::noiseColour().withAlpha (0.45f));
-    g.fillPath (paths.inFill);
-    g.setColour (t.accent.interpolatedWith (t.bg0, 0.55f));
-    g.fillPath (paths.outFill);
-    g.setColour (t.accent2.withAlpha (0.8f));
-    g.strokePath (paths.outLine, juce::PathStrokeType (0.9f));
-    const float y = yOf (proc.getThresholdDb());
-    const float dashes[] = { 3.0f, 3.0f };
-    g.setColour (t.text.withAlpha (0.6f));
-    g.drawDashedLine ({ h.getX() + 4.0f, y, h.getRight() - 4.0f, y }, dashes, 2, 1.0f);
+    LevelRaster::Layout l;
+    l.area = h;
+    l.zeroY = h.getY() + 5.0f;
+    l.rangeDb = LevelView::rangeDb;
+    l.pxPerDb = (h.getHeight() - 5.0f) / l.rangeDb;
+    l.fadeFrom = h.getY() + h.getHeight() * 0.72f;
+    l.waterY = l.zeroY - l.pxPerDb * juce::jlimit (-l.rangeDb, 0.0f, proc.getThresholdDb());
+    l.leftFade = h.getWidth() * 0.12f;
+    l.rightFade = h.getWidth() * 0.06f;
+    l.unit = 0.7f;
+    l.outputThreads = 2;
+    l.waterThreads = 4;
+    l.noiseThreads = 2;
+    l.gridStepDb = 24.0f;
+    l.noise = style::noiseColour();
+    raster.set (reader, scroll.getPosition(), 3.0 * reader.getFrameRate() / (double) juce::jmax (1.0f, h.getWidth()), l);
+    raster.draw (g, *this);
+    st::paint::fadedLine (g, { h.getX(), l.waterY }, { h.getRight(), l.waterY }, style::accentInk (0.25f).withAlpha (0.75f), 1.1f, 0.12f);
 }
 
 void DnStrip::mouseDown (const juce::MouseEvent& e)

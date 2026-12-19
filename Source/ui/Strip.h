@@ -21,9 +21,12 @@ private:
     StDnProcessor& proc;
     st::HistoryReader reader;
     st::SmoothScroll scroll;
+    LevelRaster raster;
     std::vector<std::unique_ptr<st::Knob>> knobs;
     juce::Rectangle<int> nameArea, historyArea, powerArea;
-    float reduction = 0.0f;
+    float reduction = 0.0f, shownThreshold = 0.0f;   // shown...: what the last picture had
+    int shownTenths = 0;
+    bool shownBypassed = false;
 
     void timerCallback() override;
 };

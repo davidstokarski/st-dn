@@ -5,88 +5,93 @@ namespace stdn::style
 
 void applyTheme()
 {
-    // Cool graphite, lime like a live wire: what you keep is lime, what is taken away is ember.
+    // The same graphite as the rest of the family.
     auto& t = st::Theme::get();
-    t.bg0 = juce::Colour (0xff08090a);
-    t.bg1 = juce::Colour (0xff0e1012);
-    t.bg2 = juce::Colour (0xff15181a);
-    t.bg3 = juce::Colour (0xff1e2225);
-    t.bg4 = juce::Colour (0xff2a2f33);
-    t.stroke = juce::Colour (0xff282d30);
-    t.strokeSoft = juce::Colour (0xff171a1c);
+    t.style = st::Theme::Style::silk;             // smoked glass, lifted tabs, open knob outlines, sentence case
+    t.displayTop  = juce::Colour (0xff26242b);
+    t.displayGlow = juce::Colour (0xff3b3a43);
+    t.bg0 = juce::Colour (0xff111013);
+    t.bg1 = juce::Colour (0xff18171b);
+    t.bg2 = juce::Colour (0xff1f1e23);
+    t.bg3 = juce::Colour (0xff29282e);
+    t.bg4 = juce::Colour (0xff36353c);
+    t.stroke = juce::Colour (0xff36353b);
+    t.strokeSoft = juce::Colour (0xff201f24);
     t.highlight = juce::Colour (0x12ffffff);
-    t.displayTop = juce::Colour (0xff14181a);
-    t.displayGlow = juce::Colour (0xff3a4a24);   // moss light
-    t.glassPanel = juce::Colour (0xb8171b1c);
-    t.knobLight = juce::Colour (0xffb8bcbd);
-    t.knobDark = juce::Colour (0xff676c6e);
-    t.buttonTop = juce::Colour (0xff525759);
-    t.buttonBottom = juce::Colour (0xff3a3f41);
-    t.text = juce::Colour (0xffecf0ee);
-    t.textDim = juce::Colour (0xffa1a9a8);
-    t.textFaint = juce::Colour (0xff666e6e);
-    t.accent = juce::Colour (0xffa9cf45);        // electric lime
-    t.accent2 = juce::Colour (0xffd6ee93);       // pale lime
-    t.spectrum = juce::Colour (0xffb9c2b4);
-    t.curve = juce::Colour (0xfff0f6dc);
-    t.danger = juce::Colour (0xffff5f4a);
-    t.warning = juce::Colour (0xffffc857);
+    t.glassPanel = juce::Colour (0xa8292830);
+    t.text = juce::Colour (0xffeeedf1);
+    t.textDim = juce::Colour (0xffa3a1aa);
+    t.textFaint = juce::Colour (0xff8f8d97);
+    t.spectrum = juce::Colour (0xffd9d7e0);
+    t.curve = juce::Colour (0xfff4f1f8);          // the output level
+    t.accent = juce::Colour (0xffe6dccd);         // warm white: knobs, threshold, the detection light
+    t.accent2 = juce::Colour (0xffe6dccd);
+    t.danger = juce::Colour (0xffe9857c);         // clipping and destructive states only
+    t.warning = juce::Colour (0xffd8d04f);
 }
 
-juce::Colour noiseColour() { return juce::Colour (0xffe0703f); }
+juce::Colour noiseColour() { return juce::Colour (0xffa873f2); }
 
-void paintBackdrop (juce::Graphics& g, juce::Rectangle<float> r)
+juce::Colour accentInk (float white) { return st::Theme::get().accent.interpolatedWith (juce::Colours::white, white); }
+juce::Colour dialWell() { const auto& t = st::Theme::get(); return t.bg0.interpolatedWith (t.bg1, 0.25f); }
+juce::Colour dialTick() { const auto& t = st::Theme::get(); return t.silkTick.interpolatedWith (t.bg0, 0.15f); }
+
+void paintBackdrop (juce::Graphics& g, juce::Rectangle<float> r, float top, float bottom)
 {
     const auto& t = st::Theme::get();
-    juce::ColourGradient base (t.bg0, r.getCentreX(), r.getY(), t.displayTop, r.getCentreX(), r.getBottom(), false);
-    base.addColour (0.55, t.bg1);
+    const float hair = u (1.0f);
+    juce::ColourGradient base (t.displayTop, 0.0f, top, t.silkWell, 0.0f, bottom, false);
+    base.addColour (0.42, t.bg1);
+    base.addColour (0.75, t.bg0);
     g.setGradientFill (base);
     g.fillRect (r);
 
-    auto pool = [&] (juce::Point<float> c, float radius, juce::Colour col, float alpha)
-    {
-        juce::ColourGradient rg (col.withAlpha (alpha), c.x, c.y, col.withAlpha (0.0f), c.x + radius, c.y, true);
-        g.setGradientFill (rg);
-        g.fillRect (r);
-    };
-    pool ({ r.getCentreX(), r.getBottom() + r.getHeight() * 0.08f }, r.getWidth() * 0.55f, t.displayGlow, 0.30f);
-    pool ({ r.getX() + r.getWidth() * 0.12f, r.getY() + r.getHeight() * 0.1f }, r.getWidth() * 0.34f, t.displayGlow, 0.10f);
+    const auto strip = t.bg0.interpolatedWith (t.bg1, 0.7f);
+    g.setGradientFill (juce::ColourGradient (t.bg1.interpolatedWith (t.bg2, 0.4f), 0.0f, r.getY(), strip, 0.0f, top, false));
+    g.fillRect (r.withBottom (top));
+    g.setColour (juce::Colours::white.withAlpha (0.06f));
+    g.fillRect (r.getX(), top, r.getWidth(), hair);
 
-    juce::ColourGradient vignette (juce::Colours::transparentBlack, r.getCentreX(), r.getY() + r.getHeight() * 0.5f,
-                                   juce::Colours::black.withAlpha (0.4f), r.getX() - r.getWidth() * 0.05f, r.getY() + r.getHeight() * 0.5f, true);
-    g.setGradientFill (vignette);
-    g.fillRect (r);
+    g.setColour (strip);
+    g.fillRect (r.withTop (bottom));
+    g.setColour (juce::Colours::white.withAlpha (0.07f));
+    g.fillRect (r.getX(), bottom, r.getWidth(), hair);
 }
 
-void paintTray (juce::Graphics& g, juce::Rectangle<float> r)
+void strokeArc (juce::Graphics& g, juce::Point<float> c, float radius, float from, float to, float width)
+{
+    if (to < from) std::swap (from, to);
+    to = juce::jmax (to, from + 0.35f / radius);
+    juce::Path p;
+    p.addCentredArc (c.x, c.y, radius, radius, 0.0f, from, to, true);
+    g.strokePath (p, juce::PathStrokeType (width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
+void addRadial (juce::Path& p, juce::Point<float> c, float angle, float r0, float r1)
+{
+    p.startNewSubPath (c.getPointOnCircumference (r0, angle));
+    p.lineTo (c.getPointOnCircumference (r1, angle));
+}
+
+void paintKnobFace (juce::Graphics& g, juce::Point<float> c, float radius, float lift)
 {
     const auto& t = st::Theme::get();
-    juce::Path bar;
-    bar.addRoundedRectangle (r.getX() + 6.0f, r.getY(), r.getWidth() - 12.0f, r.getHeight() + 20.0f, 16.0f, 16.0f, true, true, false, false);
-    g.setGradientFill (juce::ColourGradient (t.bg2.withAlpha (0.94f), 0.0f, r.getY(), t.bg0.withAlpha (0.97f), 0.0f, r.getBottom(), false));
-    g.fillPath (bar);
-    g.saveState();
-    g.reduceClipRegion (bar);
-    g.setGradientFill (juce::ColourGradient (t.displayGlow.withAlpha (0.16f), r.getCentreX(), r.getY(),
-                                             t.displayGlow.withAlpha (0.0f), r.getCentreX() + r.getWidth() * 0.45f, r.getY(), true));
-    g.fillRect (r);
-    g.restoreState();
-    st::paint::fadedLine (g, { r.getX() + 24.0f, r.getY() + 0.5f }, { r.getRight() - 24.0f, r.getY() + 0.5f },
-                          juce::Colours::white.withAlpha (0.10f), 1.0f, 0.18f);
+    const auto light = juce::Colours::white.withAlpha (lift);
+    g.setGradientFill (juce::ColourGradient (t.silkFaceTop.withAlpha (0.96f).overlaidWith (light), c.x, c.y - radius,
+                                             t.silkFace.withAlpha (0.96f).overlaidWith (light), c.x, c.y + radius, false));
+    g.fillEllipse (juce::Rectangle<float> (2.0f * radius, 2.0f * radius).withCentre (c));
+    g.setColour (t.silkOutline);
+    strokeArc (g, c, radius, -knobTravel - 0.0175f, knobTravel + 0.0175f, u (1.3f));
 }
 
-void paintGlass (juce::Graphics& g, juce::Rectangle<float> box, float radius)
+void textOn (juce::Graphics& g, const juce::String& text, const juce::Font& font, float x, float baseline, juce::Justification where)
 {
-    st::paint::softShadow (g, box, radius, 10.0f, 0.45f);
-    g.setColour (st::Theme::get().glassPanel);
-    g.fillRoundedRectangle (box, radius);
-    g.setColour (juce::Colours::white.withAlpha (0.04f));
-    g.drawRoundedRectangle (box.reduced (0.5f), radius, 1.0f);
-    juce::ColourGradient edge (juce::Colours::white.withAlpha (0.0f), box.getX(), 0.0f, juce::Colours::white.withAlpha (0.0f), box.getRight(), 0.0f, false);
-    edge.addColour (0.3, juce::Colours::white.withAlpha (0.13f));
-    edge.addColour (0.7, juce::Colours::white.withAlpha (0.13f));
-    g.setGradientFill (edge);
-    g.fillRect (box.getX() + radius, box.getY() + 0.5f, box.getWidth() - 2.0f * radius, 1.0f);
+    if (text.isEmpty()) return;
+    const float w = st::fonts::stringWidth (font, text);
+    const float left = where.testFlags (juce::Justification::left) ? x : where.testFlags (juce::Justification::right) ? x - w : x - w * 0.5f;
+    juce::GlyphArrangement ga;
+    ga.addLineOfText (font, text, left, baseline);
+    ga.draw (g);
 }
 
 } // namespace stdn::style

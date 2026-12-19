@@ -2,20 +2,39 @@
 
 using namespace stdn;
 
+static constexpr int displayY = 37;                        // the level display starts right under the header
+static constexpr float headerScale = StDnEditor::headerBottom / (float) st::EditorBase::headerHeight;
+
 StDnEditor::StDnEditor (StDnProcessor& p)
-    : EditorBase (p, designWidth, designHeight), proc (p), levels (p), meters (p), controls (p), detection (p), response (p), footer (p)
+    : EditorBase (p, designWidth, designHeight), proc (p), live (p), levels (p),
+      glass (levels, [this] (juce::Graphics& g, juce::Rectangle<int>)
+      {
+          g.setOrigin (0, -displayY);   // the pane paints in the display's coordinates
+          paintBackground (g, { 0, 0, designWidth, designHeight });
+      }),
+      meters (p), controls (p), detection (live), response (p, live), dial (p, live), footer (p)
 {
     header.setProductName ("DN");
+    header.setLogoColour (st::Theme::get().silkMark);
     header.setMultiViewCallback ([this] { toggleMultiView(); });
 
     auto& content = getContent();
-    for (juce::Component* c : { (juce::Component*) &levels, (juce::Component*) &meters, (juce::Component*) &controls,
-                                (juce::Component*) &detection, (juce::Component*) &response, (juce::Component*) &footer })
+    for (juce::Component* c : { (juce::Component*) &levels, (juce::Component*) &glass, (juce::Component*) &meters, (juce::Component*) &controls,
+                                (juce::Component*) &detection, (juce::Component*) &response, (juce::Component*) &dial, (juce::Component*) &footer,
+                                (juce::Component*) &headerLayer })
         content.addAndMakeVisible (c);
+    headerLayer.setInterceptsMouseClicks (false, true);
+    headerLayer.addAndMakeVisible (header);
+
+    // The display has faded out where the bar begins, so nothing moves behind the glass: one picture does.
+    glass.setBehindPainter ([] (juce::Graphics&) {});
+    glass.setRadius (style::u (22.0f));
+    glass.setBufferedToImage (true);
     controls.setBufferedToImage (true);
     footer.setBufferedToImage (true);
     header.setBufferedToImage (true);
-    header.toFront (false);
+
+    levels.onTypeThreshold = [this] { dial.showTextEntry(); };
 
     const auto seconds = (float) (double) proc.uiState.getProperty ("displaySeconds", 4.0);
     levels.setSeconds (seconds);
@@ -39,26 +58,37 @@ StDnEditor::~StDnEditor()
 
 void StDnEditor::onFrame (double dt)
 {
+    live.tick (dt);
     levels.tick (dt);
     meters.tick (dt);
-    detection.tick (dt);
+    detection.tick();
     response.tick (dt);
+    dial.tick();
     dim.setTarget (proc.isBypassed() ? 1.0f : 0.0f);
-    if (dim.tick (dt, 10.0f)) getContent().repaint (0, headerHeight, designWidth, designHeight - headerHeight - footerHeight);
+    if (dim.tick (dt, 10.0f)) getContent().repaint (0, displayY, designWidth, (int) std::ceil (footerTop) - displayY);
 }
 
 void StDnEditor::layout (juce::Rectangle<int>)
 {
+    using style::u;
     const auto all = getContent().getLocalBounds();
-    footer.setBounds (all.withTop (designHeight - footerHeight));
-    controls.setBounds (12, footer.getY() - ControlBar::height - 4, designWidth - 24, ControlBar::height);
-    const auto display = juce::Rectangle<int> (0, headerHeight, designWidth, controls.getY() - headerHeight + 8);
-    meters.setBounds (designWidth - 104, display.getY() + 8, 88, display.getHeight() - 14);
-    levels.setBounds (display.withRight (meters.getX() - 8));
+    headerLayer.setTransform (juce::AffineTransform::scale (headerScale));
+    headerLayer.setBounds (0, 0, juce::roundToInt ((float) designWidth / headerScale), juce::roundToInt ((float) designHeight / headerScale));
+    header.setBounds (0, 0, headerLayer.getWidth(), headerHeight);
 
-    const auto box = controls.getBox().translated (controls.getX(), controls.getY());
-    detection.setBounds (box.withWidth (ControlBar::sideWidth).reduced (12, 4));
-    response.setBounds (box.withLeft (box.getRight() - ControlBar::sideWidth).reduced (14, 4));
+    levels.setBounds (0, displayY, 786, 424 - displayY);
+    meters.setBounds (795, 43, 88, 386);
+    footer.setBounds (all.withTop ((int) footerTop));
+
+    const juce::Rectangle<int> bar (14, 442, 872, 73);
+    glass.setGlassBounds (bar);
+    controls.setBounds (bar);
+    detection.setBounds (40, 450, 120, 58);
+    constexpr int m = (int) ResponseView::margin;
+    response.setBounds (juce::roundToInt (u (784.0f)) - m, juce::roundToInt (u (660.0f)) - m,
+                        (int) std::ceil (ResponseView::plotWidth) + 2 * m, (int) std::ceil (ResponseView::plotHeight) + 2 * m);
+    dial.setBounds (juce::roundToInt (u (650.0f) - ThresholdDial::middleX), juce::roundToInt (u (646.0f) - ThresholdDial::middleY),
+                    ThresholdDial::size, ThresholdDial::size);
     if (multiView != nullptr) multiView->setBounds (all);
 }
 
@@ -72,10 +102,23 @@ void StDnEditor::paintBackground (juce::Graphics& g, juce::Rectangle<int> area)
         backdropScale = pixelScale;
         backdrop = juce::Image (juce::Image::RGB, juce::roundToInt ((float) full.getWidth() * pixelScale),
                                 juce::roundToInt ((float) full.getHeight() * pixelScale), false);
-        juce::Graphics bg (backdrop);
-        bg.addTransform (juce::AffineTransform::scale (pixelScale));
-        style::paintBackdrop (bg, full.toFloat());
+        {
+            juce::Graphics bg (backdrop);
+            bg.addTransform (juce::AffineTransform::scale (pixelScale));
+            style::paintBackdrop (bg, full.toFloat(), headerBottom, footerTop);
+        }
+        // a trace of noise, so the long dark gradient shows no bands
+        juce::Random rng (0x5717);
+        juce::Image::BitmapData bd (backdrop, juce::Image::BitmapData::readWrite);
+        for (int y = 0; y < bd.height; ++y)
+            for (int x = 0; x < bd.width; ++x)
+            {
+                auto* p = bd.getPixelPointer (x, y);
+                const float n = rng.nextFloat() + rng.nextFloat() - 0.5f;
+                for (int c = 0; c < 3; ++c) p[c] = (juce::uint8) juce::jlimit (0, 255, (int) std::floor ((float) p[c] + n));
+            }
     }
+    g.setOpacity (1.0f);
     g.drawImage (backdrop, area.toFloat(), juce::RectanglePlacement::stretchToFit);
 }
 
@@ -84,7 +127,7 @@ void StDnEditor::paintOverlay (juce::Graphics& g, juce::Rectangle<int>)
     // bypassed: the window dims (the footer stays bright, so Bypass is easy to find again)
     if (dim.current < 0.001f || multiView != nullptr) return;
     g.setColour (juce::Colours::black.withAlpha (0.42f * dim.current));
-    g.fillRect (0, headerHeight, designWidth, designHeight - headerHeight - footerHeight);
+    g.fillRect (juce::Rectangle<float> (0.0f, headerBottom, (float) designWidth, footerTop - headerBottom));
 }
 
 void StDnEditor::toggleMultiView()

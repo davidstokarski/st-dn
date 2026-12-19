@@ -3,23 +3,96 @@
 namespace stdn
 {
 
+using style::u;
+using style::type;
+
 namespace
 {
-    void dashedLine (juce::Graphics& g, juce::Line<float> l, juce::Colour c)
+    // The drawing, from this component's top left: it starts at the left edge of the window, right under the header.
+    constexpr float shiftY = 37.0f;                                          // the component's y in the window
+    constexpr float liveX = u (1096.0f);                                     // the live edge
+    constexpr float plotTop = u (88.0f) - shiftY, plotBottom = u (612.0f) - shiftY;   // 0 dB and -96 dB
+    constexpr float pxPerDb = (plotBottom - plotTop) / LevelView::rangeDb;
+    constexpr float leftFade = 0.09f, rightFade = 0.04f;                     // of the plot's width
+    constexpr float scaleRight = u (1130.0f);                                // the dB numbers end here
+    constexpr float pillX = liveX - u (74.0f), pillWidth = u (60.0f), pillHeight = u (22.0f), valueFromPill = u (19.0f);
+    constexpr float noteX = u (30.0f), noteHeight = u (22.0f);               // the noise floor's label
+
+    /** Pill handle: dark, outlined and faintly filled in warm white, with a light dash. `lit` 0..1 = pointed at or dragged. */
+    void paintPill (juce::Graphics& g, juce::Rectangle<float> r, float lit)
     {
-        const float dashes[] = { 4.0f, 4.0f };
-        g.setColour (c);
-        g.drawDashedLine (l, dashes, 2, 1.0f);
+        const auto& t = st::Theme::get();
+        const float rad = r.getHeight() * 0.5f;
+        st::paint::softShadow (g, r.translated (0.0f, 1.6f), rad, 4.5f, 0.5f);
+        g.setColour (t.bg1.interpolatedWith (t.bg2, 0.6f));
+        g.fillRoundedRectangle (r, rad);
+        g.setColour (t.accent.withAlpha (0.24f + 0.14f * lit));
+        g.fillRoundedRectangle (r, rad);
+        g.setColour (style::accentInk (0.4f * lit));
+        g.drawRoundedRectangle (r, rad, u (1.8f));
+        g.setColour (t.curve);
+        g.fillRoundedRectangle (juce::Rectangle<float> (u (22.0f), u (2.0f)).withCentre (r.getCentre()), u (1.0f));
     }
-    constexpr float kScaleWidth = 34.0f;   // dB labels right of the data
+}
+
+//==============================================================================
+LiveReadout::LiveReadout (StDnProcessor& p) : proc (p), live (p.getDenoiser().history)
+{
+}
+
+void LiveReadout::tick (double dt)
+{
+    live.update (dt, 0.12f);
+    const bool bypassed = proc.isBypassed(), lampOn = ! bypassed && live.detDb >= proc.getThresholdDb();
+    lamp.setTarget (lampOn ? 1.0f : 0.0f);
+    lamp.tick (dt, lampOn ? 60.0f : 14.0f);
+    reductionDb = bypassed ? 0.0f : live.grDb;
+
+    // "Playing" comes with the light and stays across the short gaps between two notes; each stays long enough to be read
+    const bool heard = lamp.current > 0.5f;
+    sincePlaying = heard ? 0.0 : sincePlaying + dt;
+    sinceSwitch += dt;
+    const bool wanted = heard || (playing && sincePlaying < 0.12);
+    if (wanted != playing && (sinceSwitch >= 0.3 || ! started))
+    {
+        playing = wanted;
+        sinceSwitch = 0.0;
+    }
+    const bool removing = reductionDb < -0.05f;
+    sinceAnything = playing || removing ? 0.0 : sinceAnything + dt;
+    idle = bypassed || sinceAnything > 0.25;
+    word.setTarget (playing ? 1.0f : 0.0f);
+    ink.setTarget (removing ? 1.0f : 0.0f);
+    if (! started) { word.snap (word.target); ink.snap (ink.target); started = true; }
+    word.tick (dt, 16.0f);
+    ink.tick (dt, 14.0f);
+
+    // the number changes 12 times a second at most, so it can be read
+    sinceNumber += dt;
+    if (sinceNumber >= 1.0 / 12.0)
+    {
+        const auto now = st::params::formatDb (removing ? reductionDb : 0.0f, 1, true, false);
+        if (now != text.number) { text.number = now; sinceNumber = 0.0; }
+    }
+    light = std::round (lamp.current * 100.0f) * 0.01f;
+    text.word = juce::roundToInt (word.current * 50.0f);
+    text.purple = juce::roundToInt (ink.current * 50.0f);
 }
 
 //==============================================================================
 LevelView::LevelView (StDnProcessor& p) : proc (p), reader (p.getDenoiser().history, 4096, 600.0f)
 {
-    setTooltip ("Lime is what you keep, ember is what is removed. Drag the threshold just above the noise, below your quietest note.");
+    setTooltip ("White is what you hear, purple is the noise that is taken away. Drag the threshold just above the noise, below your quietest note. Double-click it to type a value, "
+#if JUCE_MAC
+                "Cmd-click to reset.");
+#else
+                "Ctrl-click to reset.");
+#endif
     threshold.snap (proc.getThresholdDb());
+    valueBelow.snap (dbToY (threshold.current) < plotTop + u (12.0f) ? 1.0f : 0.0f);
 }
+
+void LevelView::repaintPlot() { repaint (getLocalBounds().withWidth ((int) std::ceil (liveX) + 1)); }   // the numbers beside it stay
 
 void LevelView::tick (double dt)
 {
@@ -31,103 +104,140 @@ void LevelView::tick (double dt)
     dirty |= ! juce::approximatelyEqual (threshold.current, threshold.target);
     threshold.tick (dt, 22.0f);
     const float floor = proc.getDenoiser().getNoiseFloorDb();
-    if (std::abs (floor - shownFloor) > 0.05f)
+    if (floor > -119.0f && std::abs (floor - floorDb) > 0.05f)
     {
-        shownFloor = shownFloor < -119.0f || floor < -119.0f ? floor : shownFloor + (floor - shownFloor) * juce::jmin (1.0f, 8.0f * (float) dt);
+        floorDb = floorDb < -119.0f ? floor : floorDb + (floor - floorDb) * juce::jmin (1.0f, 8.0f * (float) dt);
         dirty = true;
     }
-    if (dirty) repaint();
+    noiseShown.setTarget (floor > -rangeDb ? 1.0f : 0.0f);
+    dirty |= noiseShown.tick (dt, 10.0f);
+    noiseAbove.setTarget (noiseLabelCrossed() ? 1.0f : 0.0f);
+    if (noiseShown.current < 0.02f) noiseAbove.snap (noiseAbove.target);
+    dirty |= noiseAbove.tick (dt, 14.0f);
+    valueBelow.setTarget (dbToY (threshold.current) < plotTop + u (valueBelow.target > 0.5f ? 16.0f : 12.0f) ? 1.0f : 0.0f);
+    dirty |= valueBelow.tick (dt, 18.0f);
+    lit.setTarget (hover || dragging ? 1.0f : 0.0f);
+    dirty |= lit.tick (dt, 18.0f);
+    if (dirty) repaintPlot();
 }
 
-juce::Rectangle<float> LevelView::plot() const { return getLocalBounds().toFloat().withTrimmedRight (kScaleWidth); }
-
-float LevelView::dbToY (float db) const
-{
-    const auto r = plot().withTrimmedTop (10.0f);
-    return juce::jmap (juce::jlimit (-rangeDb, 0.0f, db), -rangeDb, 0.0f, r.getBottom(), r.getY());
-}
+float LevelView::dbToY (float db) const { return plotTop - juce::jlimit (-rangeDb, 0.0f, db) * pxPerDb; }
 
 juce::Rectangle<float> LevelView::handleBounds() const
 {
-    return juce::Rectangle<float> (36.0f, 14.0f).withCentre ({ plot().getRight() - 34.0f, dbToY (threshold.current) });
+    return juce::Rectangle<float> (pillWidth, pillHeight).withCentre ({ pillX, dbToY (threshold.current) });
 }
 
 bool LevelView::hits (juce::Point<float> p) const
 {
-    return plot().contains (p.x, juce::jmax (0.0f, p.y)) && std::abs (p.y - dbToY (threshold.current)) < 9.0f;
+    return p.x >= 0.0f && p.x < liveX && std::abs (p.y - dbToY (threshold.current)) < 9.0f;
+}
+
+juce::ColourGradient LevelView::acrossPlot (juce::Colour c) const
+{
+    juce::ColourGradient fade (c.withAlpha (0.0f), 0.0f, 0.0f, c.withAlpha (0.0f), liveX, 0.0f, false);
+    fade.addColour (leftFade, c);
+    fade.addColour (1.0 - rightFade, c);
+    return fade;
 }
 
 void LevelView::paint (juce::Graphics& g)
 {
+    LevelRaster::Layout l;
+    l.area = { 0.0f, 0.0f, liveX, plotBottom };
+    l.zeroY = plotTop;
+    l.pxPerDb = pxPerDb;
+    l.rangeDb = rangeDb;
+    l.fadeFrom = plotTop + 0.72f * (plotBottom - plotTop);
+    l.waterY = dbToY (threshold.current);
+    l.leftFade = leftFade * liveX;
+    l.rightFade = rightFade * liveX;
+    l.unit = u (1.0f);
+    l.noise = style::noiseColour();
+    raster.set (reader, scroll.getPosition(), juce::jmax (0.05, (double) seconds * reader.getFrameRate() / (double) liveX), l);
+    raster.draw (g, *this);
+
+    // the dB scale beside the live edge
+    if (g.getClipBounds().getRight() > (int) liveX + 4)
+    {
+        const auto font = st::fonts::medium (type (12.0f));
+        g.setColour (st::Theme::get().textFaint);
+        for (float db = -12.0f; db > -rangeDb; db -= 12.0f)
+            style::textOn (g, juce::String ((int) db), font, scaleRight, dbToY (db) + u (4.0f), juce::Justification::right);
+    }
+    paintNoiseFloor (g);
+    paintThreshold (g);
+}
+
+/** Whether the threshold runs through the noise floor's label where it normally is, below its line. */
+bool LevelView::noiseLabelCrossed() const
+{
+    const float from = dbToY (floorDb) + u (8.0f), y = dbToY (threshold.current);
+    const float slack = noiseAbove.target > 0.5f ? 5.0f : 2.0f;   // no to and fro at the edge
+    return y > from - slack && y < from + noteHeight + slack;
+}
+
+void LevelView::paintNoiseFloor (juce::Graphics& g)
+{
+    if (noiseShown.current < 0.01f) return;
     const auto& t = st::Theme::get();
-    const auto r = plot();
-
-    g.setFont (st::fonts::regular (10.0f));
-    for (float db = -12.0f; db > -rangeDb; db -= 12.0f)
+    const float y = dbToY (floorDb);
+    const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+    constexpr float stripHeight = 4.0f;
+    if (floorDots.isNull() || std::abs (scale - floorDotsScale) > 0.01f)   // 180 dots: far cheaper as a picture
     {
-        const float y = dbToY (db);
-        st::paint::fadedLine (g, { r.getX(), y }, { r.getRight(), y }, juce::Colours::white.withAlpha (0.045f), 1.0f, 0.08f);
-        g.setColour (t.textFaint.withAlpha (0.85f));
-        g.drawText (juce::String ((int) db), juce::Rectangle<float> (r.getRight() + 4.0f, y - 7.0f, kScaleWidth - 8.0f, 14.0f), juce::Justification::centredRight, false);
+        floorDotsScale = scale;
+        floorDots = juce::Image (juce::Image::ARGB, juce::roundToInt (std::ceil (liveX) * scale), juce::roundToInt (stripHeight * scale), true);
+        juce::Graphics dots (floorDots);
+        dots.addTransform (juce::AffineTransform::scale (scale));
+        dots.setGradientFill (acrossPlot (style::noiseColour().withAlpha (0.7f)));
+        for (float x = u (3.0f); x < liveX; x += u (6.0f))
+            dots.fillRoundedRectangle (x - u (1.05f), 0.5f * stripHeight - u (0.55f), u (2.1f), u (1.1f), u (0.55f));
     }
+    g.setOpacity (noiseShown.current);
+    g.drawImage (floorDots, juce::Rectangle<float> (0.0f, y - 0.5f * stripHeight, std::ceil (liveX), stripHeight));
 
-    const double fpp = juce::jmax (0.05, (double) seconds * reader.getFrameRate() / (double) juce::jmax (1.0f, r.getWidth()));
-    st::HistoryPaths paths;
-    paths.build (reader, scroll.getPosition(), r.getX() - 4.0f, r.getRight(), fpp,
-                 [this] (float db) { return dbToY (db); }, [] (float) { return 0.0f; }, r.getBottom(), 0.0f);
-    if (paths.any)
-    {
-        juce::Graphics::ScopedSaveState save (g);
-        g.reduceClipRegion (r.toNearestInt());
-        const auto noise = style::noiseColour();
-        // the data fades in from the left edge; the output covers the input, so what stays ember is what was removed
-        auto vertical = [&] (juce::Colour top, juce::Colour bottom) { return juce::ColourGradient (top, 0.0f, r.getY(), bottom, 0.0f, r.getBottom(), false); };
-        g.setGradientFill (juce::ColourGradient (noise.withAlpha (0.62f), 0.0f, dbToY (-50.0f), noise.withAlpha (0.0f), 0.0f, r.getBottom(), false));
-        g.fillPath (paths.inFill);
-        g.setColour (t.bg0);
-        g.fillPath (paths.outFill);
-        g.setGradientFill (vertical (t.accent.interpolatedWith (t.bg0, 0.28f), t.accent.interpolatedWith (t.bg0, 0.30f).withAlpha (0.0f)));
-        g.fillPath (paths.outFill);
-        g.setColour (t.accent2.withAlpha (0.9f));
-        g.strokePath (paths.outLine, juce::PathStrokeType (1.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.setGradientFill (juce::ColourGradient (t.bg0.withAlpha (0.9f), r.getX(), 0.0f, t.bg0.withAlpha (0.0f), r.getX() + 90.0f, 0.0f, false));
-        g.fillRect (r.withWidth (90.0f));
-    }
+    const auto font = st::fonts::semibold (type (12.3f));
+    const juce::String name ("Noise "), value (st::params::formatDb (floorDb));
+    const float nameW = st::fonts::stringWidth (font, name), pad = u (11.0f);
+    const bool above = noiseAbove.current > 0.5f;
+    const float alpha = std::abs (2.0f * noiseAbove.current - 1.0f) * noiseShown.current;   // it fades from one side to the other
+    const float top = above ? y - u (8.0f) - noteHeight : juce::jmin (y + u (8.0f), plotBottom + u (20.0f) - noteHeight);
+    const auto box = juce::Rectangle<float> (noteX, top, nameW + st::fonts::stringWidth (font, value) + 2.0f * pad, noteHeight);
+    g.setColour (t.bg1.withAlpha (0.8f * alpha));
+    g.fillRoundedRectangle (box, u (8.0f));
+    g.setColour (style::noiseColour().interpolatedWith (juce::Colours::white, 0.35f).withAlpha (alpha));
+    style::textOn (g, name, font, noteX + pad, top + u (15.5f), juce::Justification::left);
+    g.setColour (t.silkInk.withAlpha (alpha));
+    style::textOn (g, value, font, noteX + pad + nameW, top + u (15.5f), juce::Justification::left);
+}
 
-    // the learned noise floor
-    if (shownFloor > -rangeDb)
-    {
-        const float y = dbToY (shownFloor);
-        st::paint::fadedLine (g, { r.getX(), y }, { r.getRight(), y }, style::noiseColour().withAlpha (0.8f), 1.0f, 0.25f);
-        const auto text = "Noise " + st::params::formatDb (shownFloor);
-        const auto font = st::fonts::medium (10.5f);
-        const bool above = std::abs (dbToY (threshold.current) - (y + 11.0f)) < 16.0f || y + 22.0f > r.getBottom();
-        auto box = juce::Rectangle<float> (st::fonts::stringWidth (font, text) + 12.0f, 16.0f).withPosition (r.getX() + 24.0f, above ? y - 19.0f : y + 3.0f);
-        g.setColour (t.bg0.withAlpha (0.72f));
-        g.fillRoundedRectangle (box, 4.0f);
-        g.setFont (font);
-        g.setColour (style::noiseColour().interpolatedWith (t.text, 0.35f));
-        g.drawText (text, box, juce::Justification::centred, false);
-    }
+void LevelView::paintThreshold (juce::Graphics& g)
+{
+    const auto& t = st::Theme::get();
+    const float y = dbToY (threshold.current), thick = u (1.5f) + 0.3f * lit;
+    g.setGradientFill (acrossPlot (style::accentInk (0.25f).withAlpha (0.75f + 0.25f * lit)));
+    g.fillRect (juce::Rectangle<float> (0.0f, y - 0.5f * thick, liveX, thick));
+    paintPill (g, handleBounds(), lit);
 
-    // threshold
+    const auto text = st::params::formatDb (proc.getThresholdDb(), 1, true, false);
+    if (text != valueText)
     {
-        const float y = dbToY (threshold.current);
-        const bool lit = hover || dragging;
-        const auto hb = handleBounds();
-        const auto font = st::fonts::medium (11.0f);
-        const auto label = st::params::formatDb (proc.getThresholdDb(), 1, true, false);
-        const auto box = juce::Rectangle<float> (st::fonts::stringWidth (font, label) + 12.0f, 16.0f).withRightX (hb.getX() - 8.0f).withCentre ({ 0.0f, y });
-        const auto placed = box.withRightX (hb.getX() - 8.0f);
-        st::paint::fadedLine (g, { r.getX(), y }, { r.getX() + 48.0f, y }, t.text.withAlpha (0.35f), 1.0f, 0.5f);
-        dashedLine (g, { r.getX() + 48.0f, y, placed.getX() - 6.0f, y }, t.text.withAlpha (lit ? 0.95f : 0.65f));
-        st::paint::pillHandle (g, hb, hover, dragging);
-        g.setColour (t.bg0.withAlpha (0.78f));
-        g.fillRoundedRectangle (placed, 4.0f);
-        g.setFont (font);
-        g.setColour (lit ? t.text : t.text.withAlpha (0.85f));
-        g.drawText (label, placed, juce::Justification::centred, false);
+        valueText = text;
+        juce::GlyphArrangement glyphs;
+        glyphs.addLineOfText (st::fonts::semibold (type (12.5f)), text, 0.0f, 0.0f);
+        valueGlyphs.clear();
+        glyphs.createPath (valueGlyphs);
+        valueGlyphs.applyTransform (juce::AffineTransform::translation (-glyphs.getBoundingBox (0, -1, true).getCentreX(), 0.0f));
+        valueEdge.clear();
+        juce::PathStrokeType (u (4.0f), juce::PathStrokeType::curved, juce::PathStrokeType::rounded).createStrokedPath (valueEdge, valueGlyphs);
     }
+    const float alpha = std::abs (2.0f * valueBelow.current - 1.0f);
+    const auto place = juce::AffineTransform::translation (pillX, valueBelow.current > 0.5f ? y + valueFromPill + u (9.0f) : y - valueFromPill);
+    g.setColour (t.bg1.withAlpha (alpha));
+    g.fillPath (valueEdge, place);
+    g.setColour (t.silkInk.interpolatedWith (juce::Colours::white, 0.6f * lit).withAlpha (alpha));
+    g.fillPath (valueGlyphs, place);
 }
 
 void LevelView::setThreshold (float db)
@@ -135,17 +245,16 @@ void LevelView::setThreshold (float db)
     auto& p = proc.param (ids::threshold);
     p.setValueNotifyingHost (p.convertTo0to1 (juce::jlimit (limits::thresholdMin, limits::thresholdMax, db)));
     threshold.snap (proc.getThresholdDb());
-    repaint();
+    repaintPlot();
 }
 
 void LevelView::mouseMove (const juce::MouseEvent& e)
 {
-    const bool h = hits (e.position);
-    if (h != hover) { hover = h; repaint(); }
-    setMouseCursor (h ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
+    hover = hits (e.position);   // tick() eases to it
+    setMouseCursor (hover ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor);
 }
 
-void LevelView::mouseExit (const juce::MouseEvent&) { hover = false; repaint(); }
+void LevelView::mouseExit (const juce::MouseEvent&) { hover = false; }
 
 void LevelView::mouseDown (const juce::MouseEvent& e)
 {
@@ -153,7 +262,7 @@ void LevelView::mouseDown (const juce::MouseEvent& e)
     auto& p = proc.param (ids::threshold);
     proc.undoManager.beginNewTransaction ("Threshold");
     p.beginChangeGesture();
-    if (e.mods.isAltDown() || e.mods.isCommandDown() || e.getNumberOfClicks() == 2)
+    if (e.mods.isAltDown() || e.mods.isCommandDown())   // the knobs' reset
     {
         setThreshold (limits::thresholdDefault);
         p.endChangeGesture();
@@ -167,7 +276,7 @@ void LevelView::mouseDown (const juce::MouseEvent& e)
 void LevelView::mouseDrag (const juce::MouseEvent& e)
 {
     if (! dragging) return;
-    const float dbPerPixel = rangeDb / juce::jmax (1.0f, plot().getHeight() - 10.0f) * (e.mods.isShiftDown() ? 0.2f : 1.0f);
+    const float dbPerPixel = (e.mods.isShiftDown() ? 0.2f : 1.0f) / pxPerDb;
     dragDb = juce::jlimit (limits::thresholdMin, limits::thresholdMax, dragDb - (e.position.y - lastY) * dbPerPixel);
     lastY = e.position.y;
     setThreshold (dragDb);
@@ -179,7 +288,12 @@ void LevelView::mouseUp (const juce::MouseEvent&)
     dragging = false;
     proc.param (ids::threshold).endChangeGesture();
     proc.undoManager.setCurrentTransactionName ("Threshold  " + st::params::formatDb (proc.getThresholdDb(), 1, true, false));
-    repaint();
+}
+
+void LevelView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (e.mods.isPopupMenu() || e.mods.isCommandDown() || e.mods.isAltDown() || ! hits (e.position)) return;
+    if (onTypeThreshold) onTypeThreshold();
 }
 
 void LevelView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
@@ -199,12 +313,10 @@ MeterView::MeterView (StDnProcessor& p) : proc (p)
 
 void MeterView::mouseDown (const juce::MouseEvent&) { in.hold = out.hold = -120.0f; repaint(); }
 
-bool MeterView::advance (Column& c, st::MeterSource& source, double dt)
+void MeterView::advance (Column& c, st::MeterSource& source, double dt)
 {
     const auto reading = source.read();
     c.channels = juce::jlimit (1, 2, reading.numChannels);
-    const auto before = c.db;
-    const float holdBefore = c.hold;
     c.held += dt;
     for (int i = 0; i < c.channels; ++i)
     {
@@ -212,90 +324,119 @@ bool MeterView::advance (Column& c, st::MeterSource& source, double dt)
         db = juce::jmax (st::dsp::gainToDb (reading.peak[(size_t) i]), juce::jmax (-120.0f, db - (float) dt * 40.0f));
         if (db >= c.hold || c.held > 2.0) { c.hold = db; c.held = 0.0; }
     }
-    return before != c.db || ! juce::exactlyEqual (holdBefore, c.hold);
+}
+
+juce::Rectangle<float> MeterView::barArea() const { return { 0.0f, u (92.0f) - (float) getY(), (float) getWidth(), u (498.0f) }; }
+
+/** Bar ends in quarter px, numbers as they are written. */
+std::array<int, 8> MeterView::visible() const
+{
+    const float perDb = barArea().getHeight() / LevelView::rangeDb * 4.0f;
+    std::array<int, 8> v {};
+    size_t i = 0;
+    for (auto* c : { &in, &out })
+    {
+        for (float db : c->db) v[i++] = db > 0.0f ? 1 : juce::roundToInt (juce::jmax (-LevelView::rangeDb, db) * perDb);
+        v[i++] = juce::roundToInt (c->hold * 10.0f);
+        v[i++] = c->channels;
+    }
+    return v;
 }
 
 void MeterView::tick (double dt)
 {
-    const bool a = advance (in, proc.inputMeter, dt), b = advance (out, proc.outputMeter, dt);
-    if (a || b) repaint();
+    advance (in, proc.inputMeter, dt);
+    advance (out, proc.outputMeter, dt);
+    if (const auto v = visible(); v != shown) { shown = v; repaint(); }
 }
 
 void MeterView::paint (juce::Graphics& g)
 {
     const auto& t = st::Theme::get();
-    auto r = getLocalBounds().toFloat();
-    const auto captions = r.removeFromBottom (18.0f), readouts = r.removeFromTop (18.0f);
-    const auto bars = r.reduced (0.0f, 4.0f);
-    const float half = r.getWidth() * 0.5f;
+    const auto bars = barArea();
+    const float width = u (6.0f);
+    auto yOf = [&] (float db) { return juce::jmap (juce::jlimit (-LevelView::rangeDb, 0.0f, db), -LevelView::rangeDb, 0.0f, bars.getBottom(), bars.getY()); };
 
-    auto draw = [&] (const Column& c, float x, const char* name, juce::Colour top, juce::Colour bottom)
+    auto draw = [&] (const Column& c, float drawnX, const char* name)
     {
-        const float width = c.channels > 1 ? 6.0f : 10.0f;
-        float left = x + half * 0.5f - (c.channels > 1 ? 7.0f : 5.0f);
-        for (int i = 0; i < c.channels; ++i, left += 8.0f)
+        const float x = u (drawnX) - (float) getX();
+        for (int i = 0; i < c.channels; ++i)
         {
-            const auto slot = juce::Rectangle<float> (left, bars.getY(), width, bars.getHeight());
+            const float left = c.channels > 1 ? x + u (i == 0 ? -8.0f : 2.0f) : x - 0.5f * width;
+            const auto slot = bars.withX (left).withWidth (width);
             g.setColour (juce::Colours::black.withAlpha (0.42f));
-            g.fillRoundedRectangle (slot, 2.0f);
-            const float db = juce::jlimit (-LevelView::rangeDb, 0.0f, c.db[(size_t) i]);
-            const auto fill = slot.withTop (juce::jmap (db, -LevelView::rangeDb, 0.0f, slot.getBottom(), slot.getY()));
-            if (fill.getHeight() < 1.0f) continue;
-            g.setGradientFill (juce::ColourGradient (top, 0.0f, bars.getY(), bottom, 0.0f, bars.getBottom(), false));
-            if (c.db[(size_t) i] > 0.0f) g.setColour (t.danger);
-            g.fillRoundedRectangle (fill, 2.0f);
+            g.fillRoundedRectangle (slot, 0.5f * width);
+            const float db = c.db[(size_t) i];
+            if (const auto fill = slot.withTop (yOf (db)); fill.getHeight() >= 1.0f)
+            {
+                if (db > 0.0f) g.setColour (t.danger);
+                else g.setGradientFill (juce::ColourGradient (t.spectrum.interpolatedWith (juce::Colours::white, 0.4f).withAlpha (0.9f), 0.0f, bars.getY(),
+                                                              t.textFaint.withAlpha (0.4f), 0.0f, bars.getBottom(), false));
+                g.fillRoundedRectangle (fill, juce::jmin (0.5f * width, 0.5f * fill.getHeight()));
+            }
+            if (c.hold > -LevelView::rangeDb)
+            {
+                g.setColour (c.hold > 0.0f ? t.danger : t.curve);
+                g.fillRoundedRectangle (juce::Rectangle<float> (width + u (2.0f), u (2.0f)).withCentre ({ left + 0.5f * width, yOf (c.hold) }), u (1.0f));
+            }
         }
-        g.setFont (st::fonts::medium (10.5f));
-        g.setColour (c.hold > 0.0f ? t.danger : t.text.withAlpha (0.85f));
-        g.drawText (c.hold > -99.0f ? juce::String (c.hold, 1) : juce::String ("-inf"), readouts.withX (x).withWidth (half), juce::Justification::centred, false);
-        st::paint::caption (g, name, captions.withX (x).withWidth (half), t.textFaint, juce::Justification::centred, 9.5f);
+        g.setColour (c.hold > 0.0f ? t.danger : t.silkInk);
+        style::textOn (g, c.hold > -99.0f ? juce::String (c.hold, 1) : juce::String ("-inf"), st::fonts::semibold (type (11.5f)), x, bars.getY() - u (13.0f));
+        g.setColour (t.textFaint);
+        style::textOn (g, name, st::fonts::semibold (type (12.0f)), x, bars.getBottom() + u (21.0f));
     };
-    draw (in, r.getX(), "In", t.textDim, t.textFaint);
-    draw (out, r.getX() + half, "Out", t.accent2, t.accent.darker (0.7f));
+    draw (in, 1180.0f, "In");
+    draw (out, 1244.0f, "Out");
 }
 
 //==============================================================================
-DetectionView::DetectionView (StDnProcessor& p) : proc (p), live (p.getDenoiser().history)
+DetectionView::DetectionView (const LiveReadout& l) : live (l)
 {
     setTooltip ("Lit while the input is above the threshold. Set the threshold so every note lights it and the noise never does.");
 }
 
-void DetectionView::tick (double dt)
+void DetectionView::tick()
 {
-    live.update (dt, 0.12f);
-    light.setTarget (! proc.isBypassed() && live.detDb >= proc.getThresholdDb() ? 1.0f : 0.0f);
-    const bool moving = light.tick (dt, light.target > 0.5f ? 60.0f : 14.0f);
-    const float now = proc.isBypassed() ? 0.0f : live.grDb;
-    if (moving || std::abs (now - reduction) > 0.04f) { reduction = now; repaint(); }
+    if (juce::exactlyEqual (live.light, light) && live.getText() == shown) return;
+    light = live.light;
+    shown = live.getText();
+    repaint();
 }
 
 void DetectionView::paint (juce::Graphics& g)
 {
     const auto& t = st::Theme::get();
-    auto r = getLocalBounds().toFloat();
-    const auto centre = juce::Point<float> (r.getX() + 20.0f, r.getCentreY());
-    const float l = light.current;
-
-    const auto dot = juce::Rectangle<float> (13.0f, 13.0f).withCentre (centre);
-    g.setColour (juce::Colours::black.withAlpha (0.5f));
-    g.fillEllipse (dot.expanded (2.0f));
-    if (l > 0.01f)
+    const auto c = juce::Point<float> (u (76.0f), u (690.0f)) - getPosition().toFloat();
+    auto disc = [&] (float drawnRadius) { return juce::Rectangle<float> (u (2.0f * drawnRadius), u (2.0f * drawnRadius)).withCentre (c); };
+    if (light > 0.0f)
     {
-        g.setGradientFill (juce::ColourGradient (t.accent.withAlpha (0.45f * l), centre.x, centre.y, t.accent.withAlpha (0.0f), centre.x + 19.0f, centre.y, true));
-        g.fillEllipse (juce::Rectangle<float> (38.0f, 38.0f).withCentre (centre));
+        g.setColour (t.accent.withAlpha (0.2f * light));
+        g.fillEllipse (disc (13.0f));
+        g.setColour (t.accent.withAlpha (0.25f * light));
+        g.fillEllipse (disc (9.0f));
     }
-    g.setGradientFill (juce::ColourGradient (t.bg4.interpolatedWith (t.accent2, l), centre.x, dot.getY(), t.bg3.interpolatedWith (t.accent, l), centre.x, dot.getBottom(), false));
-    g.fillEllipse (dot);
+    g.setColour (t.silkFaceTop.interpolatedWith (t.accent, light));
+    g.fillEllipse (disc (5.5f));
+    g.setColour (t.silkOutline.interpolatedWith (style::accentInk (0.35f), light));
+    g.drawEllipse (disc (5.5f), u (1.3f));
 
-    const auto text = r.withTrimmedLeft (44.0f);
-    st::paint::caption (g, "Detection", text.withHeight (text.getHeight() * 0.5f).withTrimmedTop (8.0f), t.textDim.interpolatedWith (t.text, l), juce::Justification::centredLeft, 10.0f);
-    g.setFont (st::fonts::semibold (15.0f));
-    g.setColour (reduction < -0.05f ? style::noiseColour().interpolatedWith (t.text, 0.2f) : t.textFaint);
-    g.drawText (st::params::formatDb (reduction, 1, true, false), text.withTrimmedTop (text.getHeight() * 0.5f - 2.0f).withTrimmedBottom (8.0f), juce::Justification::centredLeft, false);
+    const float x = c.x + u (24.0f);
+    g.setColour (t.silkInkQuiet.interpolatedWith (t.text, light));
+    style::textOn (g, "Detection", st::fonts::semibold (type (13.0f)), x, c.y - u (5.0f), juce::Justification::left);
+    if (const float a = shown.wordAlpha(); a > 0.0f)
+    {
+        g.setColour (style::accentInk (0.15f).withAlpha (a));
+        style::textOn (g, "Playing", st::fonts::semibold (type (14.0f)), x, c.y + u (16.0f), juce::Justification::left);
+    }
+    if (const float a = shown.numberAlpha(); a > 0.0f)
+    {
+        g.setColour (shown.numberInk (style::noiseColour().interpolatedWith (juce::Colours::white, 0.2f)).withAlpha (a));
+        style::textOn (g, shown.number, st::fonts::semibold (type (15.0f)), x, c.y + u (16.0f), juce::Justification::left);
+    }
 }
 
 //==============================================================================
-ResponseView::ResponseView (StDnProcessor& p) : proc (p)
+ResponseView::ResponseView (StDnProcessor& p, const LiveReadout& l) : proc (p), live (l)
 {
     setTooltip ("How much each part of the spectrum is turned down right now. A ringing note keeps the range it needs.");
 }
@@ -307,49 +448,72 @@ void ResponseView::tick (double dt)
     for (int i = 0; i < numPoints; ++i)
     {
         const float hz = minHz * std::pow (maxHz / minHz, (float) i / (float) (numPoints - 1));
-        const float target = proc.isBypassed() ? 0.0f : proc.getDenoiser().getResponseDb (hz);
+        const float db = live.idle ? 0.0f : proc.getDenoiser().getResponseDb (hz);   // in silence the stages rest closed: nothing to show
+        const float target = db > floorDb ? db : floorDb - (depthDb + floorDb) * std::tanh ((floorDb - db) / (depthDb + floorDb));   // rounds off below the scale
         auto& s = shown[(size_t) i];
         if (std::abs (target - s) > 0.02f) { s += (target - s) * ease; dirty = true; }
     }
     if (dirty) repaint();
 }
 
-void ResponseView::paint (juce::Graphics& g)
+void ResponseView::paintScale (juce::Graphics& g, juce::Point<float> p)
 {
     const auto& t = st::Theme::get();
-    auto r = getLocalBounds().toFloat();
-    const auto labels = r.removeFromBottom (12.0f);
-    const auto a = r.withTrimmedTop (5.0f);
-    auto x = [&] (float proportion) { return a.getX() + a.getWidth() * proportion; };
-    auto y = [&] (float db) { return juce::jmap (juce::jlimit (-depthDb, 0.0f, db), -depthDb, 0.0f, a.getBottom(), a.getY()); };
-
-    g.setFont (st::fonts::regular (9.0f));
+    const auto font = st::fonts::medium (type (11.0f));
+    const float hair = u (1.0f);
     for (float hz : { 100.0f, 1000.0f, 10000.0f })
     {
-        const float px = x (std::log (hz / minHz) / std::log (maxHz / minHz));
-        st::paint::fadedLine (g, { px, a.getY() }, { px, a.getBottom() }, juce::Colours::white.withAlpha (0.07f), 1.0f, 0.3f);
+        const float x = p.x + plotWidth * std::log (hz / minHz) / std::log (maxHz / minHz);
+        g.setColour (juce::Colours::white.withAlpha (0.06f));
+        g.fillRect (juce::Rectangle<float> (x - 0.5f * hair, p.y, hair, plotHeight));
         g.setColour (t.textFaint);
-        g.drawText (hz >= 1000.0f ? juce::String ((int) hz / 1000) + "k" : juce::String ((int) hz), juce::Rectangle<float> (px - 16.0f, labels.getY(), 32.0f, labels.getHeight()), juce::Justification::centred, false);
+        style::textOn (g, hz >= 1000.0f ? juce::String ((int) hz / 1000) + "k" : juce::String ((int) hz), font, x, p.y + plotHeight + u (15.0f));
     }
-    st::paint::fadedLine (g, { a.getX(), y (0.0f) }, { a.getRight(), y (0.0f) }, juce::Colours::white.withAlpha (0.14f), 1.0f, 0.1f);
+    const float right = p.x + u (464.0f);
+    for (float db : { 0.0f, -30.0f, -60.0f })
+        style::textOn (g, juce::String ((int) db), font, right, p.y + u (4.0f) - plotHeight * db / depthDb, juce::Justification::right);
+    style::textOn (g, "dB", font, right, p.y + plotHeight + u (15.0f), juce::Justification::right);
+    const float y30 = p.y + plotHeight * 30.0f / depthDb;
+    st::paint::fadedLine (g, { p.x, y30 }, { p.x + plotWidth, y30 }, juce::Colours::white.withAlpha (0.05f), hair, 0.07f);
+    st::paint::fadedLine (g, p, { p.x + plotWidth, p.y }, juce::Colours::white.withAlpha (0.14f), hair, 0.07f);
+}
 
-    juce::Path line;
-    for (int i = 0; i < numPoints; ++i)
+void ResponseView::paint (juce::Graphics& g)
+{
+    const auto a = getLocalBounds().toFloat().reduced (margin).withSize (plotWidth, plotHeight);
+    auto trace = [&] (float part)
     {
-        const juce::Point<float> p (x ((float) i / (float) (numPoints - 1)), y (shown[(size_t) i]));
-        if (i == 0) line.startNewSubPath (p); else line.lineTo (p);
-    }
-    auto removed = line;
-    removed.lineTo (a.getRight(), y (0.0f));
-    removed.lineTo (a.getX(), y (0.0f));
-    removed.closeSubPath();
-    g.setColour (style::noiseColour().withAlpha (0.30f));
-    g.fillPath (removed);
-    juce::ColourGradient stroke (t.curve.withAlpha (0.0f), a.getX(), 0.0f, t.curve.withAlpha (0.0f), a.getRight(), 0.0f, false);
-    stroke.addColour (0.08, t.curve.withAlpha (0.9f));
-    stroke.addColour (0.92, t.curve.withAlpha (0.9f));
-    g.setGradientFill (stroke);
-    g.strokePath (line, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        juce::Path p;
+        for (int i = 0; i < numPoints; ++i)
+        {
+            const juce::Point<float> at (a.getX() + a.getWidth() * (float) i / (float) (numPoints - 1), a.getY() - shown[(size_t) i] * part * a.getHeight() / depthDb);
+            if (i == 0) p.startNewSubPath (at); else p.lineTo (at);
+        }
+        return p;
+    };
+    auto ink = [&] (float alpha)
+    {
+        const auto c = style::noiseColour();
+        juce::ColourGradient fade (c.withAlpha (0.0f), a.getX(), 0.0f, c.withAlpha (0.0f), a.getRight(), 0.0f, false);
+        fade.addColour (0.07, c.withAlpha (alpha));
+        fade.addColour (0.93, c.withAlpha (alpha));
+        g.setGradientFill (fade);
+    };
+    const float deepest = -*std::min_element (shown.begin(), shown.end());
+    const float depth = juce::jlimit (0.0f, 1.0f, deepest / 2.0f);   // no purple while nothing is turned down
+    if (depth <= 0.01f) return;
+
+    const auto line = trace (1.0f);
+    auto area = line;
+    area.lineTo (a.getTopRight());
+    area.lineTo (a.getTopLeft());
+    area.closeSubPath();
+    ink (0.26f * depth);
+    g.fillPath (area);
+    ink (0.34f * depth);
+    for (float part : { 0.25f, 0.5f, 0.75f }) g.strokePath (trace (part), juce::PathStrokeType (u (1.0f), juce::PathStrokeType::curved));
+    ink (depth);
+    g.strokePath (line, juce::PathStrokeType (u (1.7f), juce::PathStrokeType::curved));
 }
 
 } // namespace stdn
