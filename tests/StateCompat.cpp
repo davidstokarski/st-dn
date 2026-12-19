@@ -983,14 +983,14 @@ struct OldAu
     }
 };
 
-/** The released AU, recognised by its binary: $STDN_RELEASED_AU, dist/ST DN 0.1.0/ in the checkout or above it, or the installed
-    one while that still is the release. */
+/** The released AU, recognised by its binary: $STDN_RELEASED_AU, any folder in dist/ of the checkout or above it, or the
+    installed one while that still is the release. */
 juce::File findReleasedAu (const Released& rel)
 {
     std::vector<juce::File> places;
     if (const auto v = juce::SystemStats::getEnvironmentVariable ("STDN_RELEASED_AU", {}); v.isNotEmpty()) places.emplace_back (v);
     for (auto dir = juce::File (__FILE__).getParentDirectory(); dir != dir.getParentDirectory(); dir = dir.getParentDirectory())
-        places.push_back (dir.getChildFile (juce::String ("dist/ST DN ") + released + "/ST DN.component"));
+        for (auto& f : dir.getChildFile ("dist").findChildFiles (juce::File::findDirectories, false)) places.push_back (f.getChildFile ("ST DN.component"));
     if (const auto user = juce::SystemStats::getLogonName(); user.isNotEmpty())   // (not the home folder: the tests run with a spare one)
         places.emplace_back ("/Users/" + user + "/Library/Audio/Plug-Ins/Components/ST DN.component");
     for (auto& f : places)
@@ -1086,7 +1086,10 @@ void testOldBinary (const Released& rel)
             rows.add (i % 6 == 5 && c == 1 ? juce::String() : row.joinIntoString (" "));
         }
         auto xml = std::move (Saved (save (p)).xml);
-        xml->getChildByName ("UI")->setAttribute ("noiseProfile", rows.joinIntoString ("|"));
+        auto* ui = xml != nullptr ? xml->getChildByName ("UI") : nullptr;
+        check (ui != nullptr, "this build saves its editor state");
+        if (ui == nullptr) return;
+        ui->setAttribute ("noiseProfile", rows.joinIntoString ("|"));
         juce::MemoryBlock blob;
         juce::AudioProcessor::copyXmlToBinary (*xml, blob);
 

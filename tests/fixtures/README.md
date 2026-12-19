@@ -40,7 +40,7 @@ If a new compiler breaks "identical" in *every* render, `default` included, by v
 compiler: if it differs in the same way, the sound engine hasn't changed.
 
 The side-by-side part (the same sessions and random settings in the released AU and in this build, new sessions opened by the old
-version) needs the released `ST DN.component`: in `$STDN_RELEASED_AU`, in `dist/ST DN 0.1.0/` of the checkout or above it, or still
+version) needs the released `ST DN.component`: in `$STDN_RELEASED_AU`, in any folder of `dist/` in the checkout or above it, or still
 installed. It is recognised by its binary and the part is skipped when there is none.
 
 An instance that has learned noise keeps it when a session without any is loaded over it. 0.1.0 does that, so it is compared, not
