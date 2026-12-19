@@ -4,6 +4,10 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Signals.h"
+#include <st_shell/testing/st_gestures.h>
+#if ! JUCE_WINDOWS
+ #include <cstdlib>
+#endif
 
 using namespace stdn;
 using signals::Buffer;
@@ -341,6 +345,189 @@ static void testStress()
 }
 
 //==============================================================================
+/** An editor without a screen: audio and frames advance together, 60 frames a second. */
+struct Window
+{
+    std::unique_ptr<StDnProcessor> p;
+    std::unique_ptr<juce::AudioProcessorEditor> owned;
+    StDnEditor& ed;
+    juce::Image image;
+    const Buffer sound;
+    int pos = 0;
+
+    Window (const Values& values, Buffer s)
+        : p (make (values, 48000.0, 400, 2)), owned (p->createEditor()), ed (dynamic_cast<StDnEditor&> (*owned)), sound (std::move (s))
+    {
+        ed.setSize (StDnEditor::designWidth, StDnEditor::designHeight);
+        ed.driveFramesManually();
+        image = juce::Image (juce::Image::RGB, 2 * ed.getWidth(), 2 * ed.getHeight(), true);
+    }
+    ~Window() { owned.reset(); }
+
+    void audio()
+    {
+        juce::MidiBuffer midi;
+        for (int half = 0; half < 2; ++half)
+        {
+            Buffer b (2, 400);
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < 400; ++i) b.setSample (c, i, sound.getSample (c, (pos + i) % sound.getNumSamples()));
+            pos = (pos + 400) % sound.getNumSamples();
+            p->processBlock (b, midi);
+        }
+    }
+    void play (double seconds) { for (int i = 0; i < (int) (seconds * 60.0); ++i) { audio(); ed.stepFrame (1.0 / 60.0); } }
+    void paint()
+    {
+        juce::Graphics g (image);
+        g.addTransform (juce::AffineTransform::scale (2.0f));
+        ed.paintEntireComponent (g, true);
+    }
+    /** Pixels that are clearly purple. */
+    int purple()
+    {
+        paint();
+        const juce::Image::BitmapData bd (image, juce::Image::BitmapData::readOnly);
+        int n = 0;
+        for (int y = 0; y < bd.height; ++y)
+            for (int x = 0; x < bd.width; ++x)
+            {
+                const auto c = bd.getPixelColour (x, y);
+                if (c.getBlue() > c.getGreen() + 20 && c.getRed() > c.getGreen() + 8) ++n;
+            }
+        return n;
+    }
+};
+
+static Buffer playing() { return signals::mix (signals::guitar (48000.0, 2), signals::noise (signals::Noise::emi, 48000.0, 8.0, -58.0f, 2)); }
+
+/** Gestures, live words, colours and the time per frame. Alone: --editor. */
+static void testEditor()
+{
+    std::cout << "Editor: gestures, live words, colours\n";
+    {
+        Window w ({}, playing());
+        const int tried = st::testing::checkGestures (w.ed, [] (bool ok, const juce::String& what) { check (ok, what); });
+        check (tried == 3, "three knobs in the window, found " + juce::String (tried));
+
+        // the threshold line: Cmd- and Alt-click reset anywhere on it, a double-click types on the centre dial
+        auto& view = w.ed.getLevelView();
+        auto& dial = w.ed.getDial();
+        auto& threshold = w.p->param (ids::threshold);
+        for (float x : { 20.0f, view.handleBounds().getCentreX() })
+        {
+            auto at = [&] { w.ed.stepFrame (1.0); return juce::Point<float> (x, view.handleBounds().getCentreY()); };
+            for (int mod : { (int) juce::ModifierKeys::commandModifier, (int) juce::ModifierKeys::altModifier })
+            {
+                setParam (*w.p, ids::threshold, -31.0f);
+                st::testing::click (view, at(), mod);
+                check (std::abs (threshold.getValue() - threshold.getDefaultValue()) < 1.0e-5f, "threshold line: Cmd / Alt-click resets");
+            }
+            setParam (*w.p, ids::threshold, -31.0f);
+            st::testing::doubleClick (view, at());
+            check (std::abs (getParam (*w.p, ids::threshold) + 31.0f) < 0.06f, "threshold line: a double-click changes nothing");
+            auto* field = st::testing::openField (dial);
+            check (field != nullptr, "threshold line: a double-click opens the text field on the dial");
+            if (field != nullptr)
+            {
+                check (dial.getLocalBounds().contains (field->getBounds()) && std::abs (field->getBounds().getCentreX() - (int) ThresholdDial::middleX) <= 1, "the field is in the middle of the dial");
+                field->setText ("-42.5", false);
+                if (field->onReturnKey) field->onReturnKey();
+                check (std::abs (getParam (*w.p, ids::threshold) + 42.5f) < 0.06f, "threshold line: the typed value is set");
+            }
+        }
+
+        // dragging: one dB per dB on the scale, Shift is five times finer, the ends hold
+        auto drag = [&] (float from, float dy, int mods)
+        {
+            setParam (*w.p, ids::threshold, from);
+            w.ed.stepFrame (1.0);
+            const auto start = view.handleBounds().getCentre();
+            view.mouseDown (st::testing::mouseEvent (view, start, 1, mods));
+            view.mouseDrag (st::testing::mouseEvent (view, start.translated (0.0f, dy), 1, mods));
+            view.mouseUp (st::testing::mouseEvent (view, start.translated (0.0f, dy), 1, mods));
+            return getParam (*w.p, ids::threshold) - from;
+        };
+        const float coarse = drag (-50.0f, -40.0f, 0), fine = drag (-50.0f, -40.0f, juce::ModifierKeys::shiftModifier);
+        check (coarse > 9.0f && coarse < 12.0f, "threshold drag: 40 px = " + f1 (coarse));
+        check (std::abs (fine - coarse * 0.2f) < 0.15f, "threshold drag with Shift: " + f1 (fine));
+        drag (-50.0f, -2000.0f, 0);
+        check (std::abs (getParam (*w.p, ids::threshold) - limits::thresholdMax) < 0.01f, "threshold drag stops at the top");
+        drag (-50.0f, 2000.0f, 0);
+        check (std::abs (getParam (*w.p, ids::threshold) - limits::thresholdMin) < 0.01f, "threshold drag stops at the bottom");
+    }
+    {
+        // the word and the number take turns calmly, also while the threshold sits right in the noise
+        for (float threshold : { -50.0f, -55.0f, -56.0f, -57.0f, -57.5f, -58.0f, -59.0f })
+        {
+            auto p = make ({ { ids::threshold, threshold } }, 48000.0, 400, 2);
+            LiveReadout live (*p);
+            const auto di = playing();
+            juce::MidiBuffer midi;
+            int sinceChange = 0, shortest = 1 << 20, changes = 0;
+            bool was = false;
+            for (int frame = 0; frame * 800 + 800 <= di.getNumSamples(); ++frame, ++sinceChange)
+            {
+                Buffer b (2, 800);
+                for (int c = 0; c < 2; ++c) b.copyFrom (c, 0, di, c, frame * 800, 800);
+                Buffer first (b.getArrayOfWritePointers(), 2, 0, 400), second (b.getArrayOfWritePointers(), 2, 400, 400);
+                p->processBlock (first, midi);
+                p->processBlock (second, midi);
+                live.tick (1.0 / 60.0);
+                const bool now = live.getText().word > 25;
+                if (now != was) { if (changes++ > 0) shortest = juce::jmin (shortest, sinceChange); sinceChange = 0; was = now; }
+            }
+            check ((changes >= 2 || threshold < -54.0f) && shortest >= 15, "Playing stays readable at " + f1 (threshold) + ": shortest " + juce::String (shortest) + " frames, " + juce::String (changes) + " changes");
+        }
+    }
+    {
+        Window removing ({}, signals::noise (signals::Noise::emi, 48000.0, 4.0, -60.0f, 2));
+        removing.play (3.0);
+        const int n = removing.purple();
+        check (n > 20000, "noise being removed shows in purple: " + juce::String (n));
+    }
+    for (int c = 0; c < 3; ++c)
+    {
+        Buffer silence (2, 48000);
+        silence.clear();
+        Window w (c == 0 ? Values {} : c == 1 ? Values { { ids::threshold, -90.0f } } : Values { { ids::strength, 0.0f } }, c == 0 ? silence : playing());
+        w.play (c == 2 ? 0.5 : 3.0);   // with Strength at 0 only until the noise floor and its purple line are found
+        const bool learned = w.p->getDenoiser().getNoiseFloorDb() > -96.0f;
+        const int n = w.purple();
+        check (learned || n == 0, juce::String (c == 0 ? "silence" : c == 1 ? "threshold at -90 dB" : "strength 0") + ": no purple while nothing is removed, found " + juce::String (n));
+        check (! learned || c == 2, "nothing learned");
+    }
+}
+
+/** What one frame of the whole window costs at 2x while audio runs (the worst case: a host repaints only what changed). */
+static void testFrameTime()
+{
+    Window w ({}, playing());
+    w.play (4.5);
+    w.paint();
+    std::vector<double> whole, tick;
+    for (int i = 0; i < 480; ++i)
+    {
+        w.audio();
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        w.ed.stepFrame (1.0 / 60.0);
+        const auto t1 = juce::Time::getMillisecondCounterHiRes();
+        w.paint();
+        whole.push_back (juce::Time::getMillisecondCounterHiRes() - t0);
+        tick.push_back (t1 - t0);
+    }
+    std::sort (whole.begin(), whole.end());
+    std::sort (tick.begin(), tick.end());
+    auto at = [] (const std::vector<double>& v, double part) { return v[(size_t) (part * (double) (v.size() - 1))]; };
+    juce::String load;
+   #if ! JUCE_WINDOWS
+    double now[1] = {};
+    if (getloadavg (now, 1) == 1) load = ", machine load " + juce::String (now[0], 1);
+   #endif
+    std::cout << "  Frame (whole window, 2x): median " << juce::String (at (whole, 0.5), 2) << " ms, 95 % " << juce::String (at (whole, 0.95), 2)
+              << " ms, of which the update " << juce::String (at (tick, 0.5), 2) << " ms" << load << "\n";
+}
+
+//==============================================================================
 static void writeWav (const juce::File& file, const Buffer& b, double sr)
 {
     file.deleteFile();
@@ -388,6 +575,9 @@ int main (int argc, char** argv)
     juce::ScopedJuceInitialiser_GUI gui;
     if (args.contains ("--render")) return render (args);
     if (args.contains ("--demo")) return demo (juce::File::getCurrentWorkingDirectory().getChildFile (args[args.indexOf ("--demo") + 1]));
+    testEditor();
+    testFrameTime();
+    if (args.contains ("--editor")) return failures == 0 ? 0 : 1;
     testTransparency();
     testNoise();
     testGuitar();
