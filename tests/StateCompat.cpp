@@ -68,7 +68,7 @@ struct Tally
         ++count;
         if (! ok) { ++bad; if (examples.size() < 6) examples.add (example); }
     }
-    void near (double got, double expected, double tolerance, const juce::String& name)
+    void isNear (double got, double expected, double tolerance, const juce::String& name)
     {
         const double d = std::abs (got - expected);
         worst = juce::jmax (worst, d);
@@ -284,7 +284,7 @@ void expectValues (StDnProcessor& p, const Released& rel, const juce::String& st
     for (auto& r : rel.params)
     {
         if (except.contains (r.id)) continue;
-        if (auto* q = p.apvts.getParameter (r.id)) t.near (q->getValue(), r.values.at (state), tolerance, r.id);
+        if (auto* q = p.apvts.getParameter (r.id)) t.isNear (q->getValue(), r.values.at (state), tolerance, r.id);
         else t.add (false, r.id + " is gone");
     }
 }
@@ -397,10 +397,10 @@ void testParameters (const Released& rel)
         labels.add (q->getLabel() == r.label, r.id);
         automatable.add (q->isAutomatable() == r.automatable, r.id);
         steps.add (stepsOf (*q) == r.steps, r.id + " has " + juce::String (stepsOf (*q)) + ", had " + juce::String (r.steps));
-        defaults.near (q->getDefaultValue(), r.def, kValueTolerance, r.id);
+        defaults.isNear (q->getDefaultValue(), r.def, kValueTolerance, r.id);
         for (auto& [percent, t] : r.text)
             text.add (q->getText ((float) percent * 0.01f, 200) == t, r.id + " at " + juce::String (percent) + "%: " + q->getText ((float) percent * 0.01f, 200) + ", was " + t);
-        for (auto& [t, value] : r.typed) typed.near (q->getValueForText (t), value, kValueTolerance, r.id + " \"" + t + "\"");
+        for (auto& [t, value] : r.typed) typed.isNear (q->getValueForText (t), value, kValueTolerance, r.id + " \"" + t + "\"");
         if (r.steps > 0)
         {
             juce::StringArray c;
@@ -433,7 +433,7 @@ void testRanges (const Released& rel)
             auto* q = p.apvts.getParameter (r.id);
             const auto it = old.find (r.id);
             if (q == nullptr || it == old.end()) { t.add (false, r.id + " missing"); continue; }
-            t.near (q->convertFrom0to1 ((float) percent * 0.01f), it->second, plainTolerance (it->second, *q), r.id + " at " + juce::String (percent) + "%");
+            t.isNear (q->convertFrom0to1 ((float) percent * 0.01f), it->second, plainTolerance (it->second, *q), r.id + " at " + juce::String (percent) + "%");
         }
     }
     std::cout << "    " << t.count << " points, largest difference " << t.worst << "\n";
@@ -448,7 +448,7 @@ void testStates (const Released& rel)
     {
         Tally t (what);
         for (auto& [id, plain] : old.plain)
-            if (auto* q = p.apvts.getParameter (id)) t.near (q->convertFrom0to1 (q->getValue()), plain, plainTolerance (plain, *q), id);
+            if (auto* q = p.apvts.getParameter (id)) t.isNear (q->convertFrom0to1 (q->getValue()), plain, plainTolerance (plain, *q), id);
         worstPlain = juce::jmax (worstPlain, t.worst);
     };
 
@@ -657,7 +657,7 @@ void testPresetFolder (const Released& rel)
             {
                 auto* x = now->getFirstChildElement()->getChildByAttribute ("id", e->getStringAttribute ("id"));
                 if (x == nullptr) t.add (false, e->getStringAttribute ("id") + " is gone");
-                else t.near (x->getDoubleAttribute ("value"), e->getDoubleAttribute ("value"), kPlainTolerance * 300.0, e->getStringAttribute ("id"));
+                else t.isNear (x->getDoubleAttribute ("value"), e->getDoubleAttribute ("value"), kPlainTolerance * 300.0, e->getStringAttribute ("id"));
             }
         st::pumpMessages (0.01);
     }
@@ -737,7 +737,7 @@ void testOddStates (const Released& rel)
         }));
         expectValues (p, rel, state, "state with missing parameters: the others", kValueTolerance, missing);
         Tally t ("missing parameters are at their default in a new instance");
-        for (auto& id : missing) t.near (p.param (id).getValue(), p.param (id).getDefaultValue(), kValueTolerance, id);
+        for (auto& id : missing) t.isNear (p.param (id).getValue(), p.param (id).getDefaultValue(), kValueTolerance, id);
     }
 
     // garbage changes nothing
@@ -1030,7 +1030,7 @@ void testOldBinary (const Released& rel)
                 auto* q = p.apvts.getParameter (id);
                 const auto it = now.plain.find (id);
                 if (q == nullptr || it == now.plain.end()) t.add (false, step + " " + id + " is gone");
-                else t.near (it->second, value, sameArithmetic ? 0.0 : plainTolerance (value, *q), step + " " + id);
+                else t.isNear (it->second, value, sameArithmetic ? 0.0 : plainTolerance (value, *q), step + " " + id);
             }
             t.add (was.ui == now.ui, step + ": editor state");
             return std::pair { a, b };
@@ -1059,7 +1059,7 @@ void testOldBinary (const Released& rel)
         {
             Tally t (what + " has the same values");
             for (auto& r : rel.params)
-                if (auto* q = p.apvts.getParameter (r.id)) t.near (fresh.get (r), q->getValue(), kReloadTolerance, r.id);
+                if (auto* q = p.apvts.getParameter (r.id)) t.isNear (fresh.get (r), q->getValue(), kReloadTolerance, r.id);
         }
         const Saved back (fresh.save());
         check (back.presetName == now.presetName && back.ui == now.ui, what + " has the same preset name, learned noise and window");
@@ -1105,7 +1105,7 @@ void testOldBinary (const Released& rel)
         if (sameArithmetic)
             for (size_t b = 0; b < now.sound.hashes.size(); ++b) sound.add (now.sound.hashes[b] == was.hashes[b], name + " stretch " + juce::String ((int) b));
         else
-            for (size_t k = 0; k < now.sound.kept.size(); ++k) sound.near (now.sound.kept[k], was.kept[k], 1.0e-3 * juce::jmax (1.0f, was.peak), name);
+            for (size_t k = 0; k < now.sound.kept.size(); ++k) sound.isNear (now.sound.kept[k], was.kept[k], 1.0e-3 * juce::jmax (1.0f, was.peak), name);
     }
     check (silent == 0, "the random settings can be heard");
 }
