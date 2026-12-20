@@ -21,7 +21,9 @@ void Denoiser::prepare (double sampleRate, int numChannels)
 
     // The full-band detector only drops DC, first order: a steeper filter would ring on after a muted note (and hold the
     // noise open) and shift the phase of hum, so its peak would no longer be the one the display shows.
-    dcBlocker.prepare (fs, channels, 25.0);
+    using st::dsp::pair;
+    auto onePole = [this] (double hz) { const double g = std::tan (st::dsp::kPi * hz / fs); return g / (1.0 + g); };
+    blockerG = pair (onePole (juce::jlimit (0.01, 0.49 * fs, 25.0)));
     for (size_t k = 1; k < numStages; ++k)
     {
         // each detector hears what its shelf turns down
@@ -29,11 +31,11 @@ void Denoiser::prepare (double sampleRate, int numChannels)
         const double q[2] = { 0.541196, 1.306563 };   // 4th-order Butterworth
         for (size_t s = 0; s < 2; ++s)
         {
-            detectors[k][s].prepare (channels);
-            detectors[k][s].setParameters (st::dsp::BiquadType::highPass, fs, hz, q[s]);
+            const auto c = st::dsp::BiquadCoeffs::design (st::dsp::BiquadType::highPass, fs, hz, q[s]);
+            auto& f = detectors[k][s];
+            f.b0 = pair (c.b0); f.b1 = pair (c.b1); f.b2 = pair (c.b2); f.a1 = pair (c.a1); f.a2 = pair (c.a2);
         }
-        const double g = std::tan (st::dsp::kPi * hz / fs);
-        lowG[k] = g / (1.0 + g);
+        lowG[k] = pair (onePole (hz));
     }
 
     openCoeff = st::dsp::onePoleCoeff (0.1, fs);
@@ -52,14 +54,14 @@ void Denoiser::prepare (double sampleRate, int numChannels)
 
 void Denoiser::reset() noexcept
 {
-    dcBlocker.reset();
-    for (auto& stage : detectors) for (auto& f : stage) f.reset();
+    blockerState = st::dsp::pair (0.0);
+    for (auto& stage : detectors) for (auto& f : stage) f.z1 = f.z2 = st::dsp::pair (0.0);
+    lowState.fill (st::dsp::pair (0.0));
     bucketCount = bucketIndex = tickCount = frameCount = 0;
     frameIn = frameOut = frameDet = 0.0f;
     energyIn = energyOut = 0.0;
     for (auto& c : ch)
     {
-        c.lowState.fill (0.0);
         for (auto& b : c.buckets) b.fill (0.0f);
         c.held.fill (0.0f);
         c.level.fill (0.0f);
@@ -96,20 +98,23 @@ void Denoiser::updateThresholds (Channel& c) noexcept
 
 void Denoiser::updateTarget (Channel& c, int stage) noexcept
 {
-    const auto k = (size_t) stage;
-    if (c.attackBuckets > 0) { c.target[k] = 1.0f; return; }
-    const float below = juce::jlimit (0.0f, 1.0f, (c.thresholdDb[k] - st::dsp::fastGainToDb (c.level[k])) / kneeDb);
-    const float amount = below * below * (3.0f - 2.0f * below) * settings.strength;
-    c.target[k] = amount > 0.0f ? st::dsp::fastDbToGain (-rangeDb[k] * amount) : 1.0f;
+    c.target[(size_t) stage] = targetFor (c, stage, c.attackBuckets > 0);
 }
 
-void Denoiser::detectAttack (Channel& c) noexcept
+/** The gain a stage should have at its detector's level; `held`: a pick attack keeps it open. */
+float Denoiser::targetFor (const Channel& c, int stage, bool held) const noexcept
+{
+    const auto k = (size_t) stage;
+    if (held) return 1.0f;
+    const float below = juce::jlimit (0.0f, 1.0f, (c.thresholdDb[k] - st::dsp::fastGainToDb (c.level[k])) / kneeDb);
+    const float amount = below * below * (3.0f - 2.0f * below) * settings.strength;
+    return amount > 0.0f ? st::dsp::fastDbToGain (-rangeDb[k] * amount) : 1.0f;
+}
+
+bool Denoiser::detectAttack (const Channel& c) const noexcept
 {
     const float now = st::dsp::fastGainToDb (c.level[0]);
-    if (now < settings.thresholdDb || now < *std::min_element (c.recentDb.begin(), c.recentDb.end()) + kAttackRiseDb) return;
-    c.attackBuckets = kAttackBuckets;
-    c.target.fill (1.0f);
-    c.gain.fill (1.0f);   // at once: the signal is only as loud as the threshold here, so the step is inaudible
+    return now >= settings.thresholdDb && now >= *std::min_element (c.recentDb.begin(), c.recentDb.end()) + kAttackRiseDb;
 }
 
 void Denoiser::learn (int channel) noexcept
@@ -141,8 +146,230 @@ void Denoiser::publish (int channel) noexcept
 }
 
 //==============================================================================
+/** The detectors' filters, all in one loop (they don't depend on each other, so the processor overlaps them), and the
+    loudest sample each of them heard. */
+void Denoiser::listen (Piece& p, int n) noexcept
+{
+    using namespace st::dsp;
+    auto f = detectors;
+    auto s = blockerState;
+    const auto g = blockerG;
+    Double2 loudest[numStages];
+    for (auto& l : loudest) l = pair (0.0);
+
+    for (int i = 0; i < n; ++i)
+    {
+        const Double2 x = p.x[i];
+        const Double2 v = (x - s) * g;
+        const Double2 low = v + s;
+        s = low + v;
+        const Double2 d = magnitude (roundToFloat (x - low));
+        p.heard[0][i] = d;
+        loudest[0] = larger (loudest[0], d);
+
+        for (size_t k = 1; k < numStages; ++k)
+        {
+            auto &a = f[k][0], &b = f[k][1];
+            const Double2 y = a.b0 * x + a.z1;
+            a.z1 = a.b1 * x - a.a1 * y + a.z2;
+            a.z2 = a.b2 * x - a.a2 * y;
+            const Double2 w = roundToFloat (y);
+            const Double2 z = b.b0 * w + b.z1;
+            b.z1 = b.b1 * w - b.a1 * z + b.z2;
+            b.z2 = b.b2 * w - b.a2 * z;
+            const Double2 h = magnitude (roundToFloat (z));
+            p.heard[k][i] = h;
+            loudest[k] = larger (loudest[k], h);
+        }
+    }
+
+    for (size_t k = 1; k < numStages; ++k)
+        for (size_t j = 0; j < 2; ++j) { detectors[k][j].z1 = f[k][j].z1; detectors[k][j].z2 = f[k][j].z2; }
+    blockerState = s;
+    for (size_t k = 0; k < numStages; ++k)
+    {
+        p.loudest[2 * k] = (float) first (loudest[k]);
+        p.loudest[2 * k + 1] = (float) second (loudest[k]);
+    }
+}
+
+/** One stage of one channel sample by sample: its detector rises to a new level, or a pick attack (at sample `attackAt`, if
+    >= 0) opens it. Returns where an attack was found (stage 0 only), or attackAt. */
+int Denoiser::followEvents (Piece& p, int channel, int stage, int n, float start, int attackAt, bool held) noexcept
+{
+    auto& c = ch[(size_t) channel];
+    const auto k = (size_t) stage;
+    const size_t lane = 2 * k + (size_t) channel;
+    auto& bucket = c.buckets[k][(size_t) bucketIndex];
+    float g = start, t = c.target[k];
+
+    for (int i = 0; i < n; ++i)
+    {
+        // an attack opens the stage at once: the signal is only as loud as the threshold here, so the step is inaudible
+        if (i == attackAt) { held = true; t = g = 1.0f; }
+        const auto& heard = p.heard[k][i];
+        const auto d = (float) (channel == 0 ? st::dsp::first (heard) : st::dsp::second (heard));
+        if (d > bucket)
+        {
+            bucket = d;
+            if (d > c.level[k])
+            {
+                c.level[k] = d;
+                t = targetFor (c, stage, held);
+                if (stage == 0 && detectAttack (c))
+                {
+                    if (attackAt < 0) attackAt = i;
+                    held = true;
+                    t = g = 1.0f;
+                }
+            }
+        }
+        g += (t - g) * (t > g ? openCoeff : closeCoeff);
+        if (std::abs (t - g) < 1.0e-5f) g = t;   // lands exactly, so an open stage is exactly transparent
+        p.gain[i][lane] = g;
+    }
+    c.target[k] = t;
+    c.gain[k] = g;
+    return attackAt;
+}
+
+/** Detector levels, targets and gains of every stage. */
+void Denoiser::followGains (Piece& p, int nc, int n) noexcept
+{
+    using namespace st::dsp;
+    alignas (16) std::array<float, kLanes> start, target, coeff, end;
+    std::array<bool, kLanes> events {};
+    p.moving = false;
+    for (size_t k = 0; k < numStages; ++k)
+        for (size_t c = 0; c < 2; ++c)
+        {
+            const size_t lane = 2 * k + c;
+            const float g = ch[c].gain[k], t = ch[c].target[k];
+            start[lane] = g;
+            target[lane] = t;
+            coeff[lane] = t > g ? openCoeff : closeCoeff;
+            if ((int) c >= nc) { target[lane] = g; continue; }
+
+            // peak of this stage's range: the current bucket + the held maximum of the earlier ones
+            events[lane] = p.loudest[lane] > ch[c].level[k];
+            auto& bucket = ch[c].buckets[k][(size_t) bucketIndex];
+            if (! events[lane]) bucket = juce::jmax (bucket, p.loudest[lane]);
+            if (events[lane] || ! juce::exactlyEqual (g, t)) p.moving = true;
+        }
+    if (! p.moving) return;
+
+    // the targets stand still for most of them
+    {
+        Float4 g[kLanes / 4], t[kLanes / 4], a[kLanes / 4];
+        for (int v = 0; v < kLanes / 4; ++v) { g[v] = load4 (start.data() + 4 * v); t[v] = load4 (target.data() + 4 * v); a[v] = load4 (coeff.data() + 4 * v); }
+        for (int i = 0; i < n; ++i)
+            for (int v = 0; v < kLanes / 4; ++v)
+            {
+                g[v] += (t[v] - g[v]) * a[v];
+                store4 (p.gain[i] + 4 * v, g[v]);
+            }
+        for (int v = 0; v < kLanes / 4; ++v) store4 (end.data() + 4 * v, g[v]);
+    }
+
+    // the rest: something happens inside this piece
+    for (int c = 0; c < nc; ++c)
+    {
+        auto& channel = ch[(size_t) c];
+        const bool held = channel.attackBuckets > 0;
+        int attackAt = -1;
+        for (int k = 0; k < numStages; ++k)
+        {
+            const auto lane = (size_t) (2 * k + c);
+            const bool lands = std::abs (target[lane] - end[lane]) < 1.0e-5f && ! juce::exactlyEqual (start[lane], target[lane]);
+            if (events[lane] || lands || attackAt >= 0) attackAt = followEvents (p, c, k, n, start[lane], attackAt, held);
+            else channel.gain[(size_t) k] = end[lane];
+        }
+        if (attackAt >= 0) channel.attackBuckets = kAttackBuckets;
+    }
+}
+
+/** The audio: a gain, then five first-order high shelves in series. */
+template <bool moving>
+void Denoiser::turnDown (const Piece& p, Double2* out, int n) noexcept
+{
+    using namespace st::dsp;
+    auto s = lowState;
+    const auto lg = lowG;
+    const Double2 one = pair (1.0);
+    std::array<Double2, numStages> still;
+    for (size_t k = 0; k < numStages; ++k)
+        still[k] = pair ((double) ch[0].gain[k], (double) ch[1].gain[k]) - (k == 0 ? pair (0.0) : one);
+
+    for (int i = 0; i < n; ++i)
+    {
+        auto change = [&] (size_t k)
+        {
+            if constexpr (! moving) return still[k];
+            else if (k == 0) return pair ((double) p.gain[i][0], (double) p.gain[i][1]);
+            else return pair ((double) p.gain[i][2 * k], (double) p.gain[i][2 * k + 1]) - one;
+        };
+        Double2 y = p.x[i];
+        y *= change (0);
+        for (size_t k = 1; k < numStages; ++k)
+        {
+            const Double2 v = (y - s[k]) * lg[k];
+            const Double2 low = v + s[k];
+            s[k] = low + v;
+            y += change (k) * (y - low);
+        }
+        out[i] = y;
+    }
+    lowState = s;
+}
+
+/** What happens every bucket, millisecond and display frame. */
+void Denoiser::finishPiece (int nc, int n) noexcept
+{
+    bucketCount += n;
+    if (bucketCount >= bucketLength)
+    {
+        bucketCount = 0;
+        bucketIndex = (bucketIndex + 1) % numBuckets;
+        for (int i = 0; i < nc; ++i)
+        {
+            auto& c = ch[(size_t) i];
+            c.recentDb[(size_t) bucketIndex] = st::dsp::fastGainToDb (c.level[0]);
+            if (c.attackBuckets > 0 && --c.attackBuckets == 0) updateThresholds (c);
+            for (size_t k = 0; k < numStages; ++k)
+            {
+                c.buckets[k][(size_t) bucketIndex] = 0.0f;
+                const float held = *std::max_element (c.buckets[k].begin(), c.buckets[k].end());
+                if (! juce::exactlyEqual (held, c.level[k])) { c.level[k] = held; updateTarget (c, (int) k); }
+            }
+        }
+    }
+
+    tickCount += n;
+    if (tickCount >= tickLength)
+    {
+        tickCount = 0;
+        for (int i = 0; i < nc; ++i) learn (i);
+    }
+
+    frameCount += n;
+    if (frameCount >= frameLength)
+    {
+        st::LevelHistory::Frame f;
+        f.inDb = st::dsp::gainToDb (frameIn);
+        f.outDb = st::dsp::gainToDb (frameOut);
+        f.detDb = st::dsp::gainToDb (frameDet);
+        f.grDb = energyIn > 1.0e-12 ? juce::jlimit (-96.0f, 0.0f, st::dsp::powerToDb ((float) (energyOut / energyIn))) : 0.0f;
+        history.push (f);
+        frameCount = 0;
+        frameIn = frameOut = frameDet = 0.0f;
+        for (size_t k = 0; k < numStages; ++k)
+            sharedGain[k].store (nc > 1 ? juce::jmax (ch[0].gain[k], ch[1].gain[k]) : ch[0].gain[k], std::memory_order_relaxed);
+    }
+}
+
 void Denoiser::process (float* const* io, int numChannels, int numSamples) noexcept
 {
+    using namespace st::dsp;
     if (profileRestored.exchange (false, std::memory_order_acquire))
         for (size_t i = 0; i < maxChannels; ++i)
         {
@@ -153,101 +380,79 @@ void Denoiser::process (float* const* io, int numChannels, int numSamples) noexc
         }
 
     const int nc = juce::jmin (numChannels, channels);
-    for (int i = 0; i < numSamples; ++i)
+    Piece piece;
+    Double2 result[kPiece];
+    for (int start = 0; start < numSamples;)
     {
-        const float bypass = bypassAmount.getNext(), delta = deltaAmount.getNext();
-        for (int n = 0; n < nc; ++n)
+        // never across the end of a bucket, tick or display frame
+        const int n = juce::jmin (juce::jmin (numSamples - start, (int) kPiece),
+                                  juce::jmin (bucketLength - bucketCount, tickLength - tickCount, frameLength - frameCount));
+        float in[2][kPiece] {};
+        for (int c = 0; c < nc; ++c)
         {
-            auto& c = ch[(size_t) n];
-            float x = io[n][i];
-            if (! std::isfinite (x)) x = 0.0f;   // never let a broken sample into the filters
-
-            double y = x;
-            for (size_t k = 0; k < numStages; ++k)
-            {
-                // detector: peak of this stage's range, current bucket + the held maximum of the earlier ones
-                const float d = std::abs (k == 0 ? dcBlocker.processSample (n, x)
-                                                 : detectors[k][1].processSample (n, detectors[k][0].processSample (n, x)));
-                auto& bucket = c.buckets[k][(size_t) bucketIndex];
-                if (d > bucket)
-                {
-                    bucket = d;
-                    if (d > c.level[k])
-                    {
-                        c.level[k] = d;
-                        updateTarget (c, (int) k);
-                        if (k == 0) detectAttack (c);
-                    }
-                }
-
-                float& g = c.gain[k];
-                const float t = c.target[k];
-                g += (t - g) * (t > g ? openCoeff : closeCoeff);
-                if (std::abs (t - g) < 1.0e-5f) g = t;   // lands exactly, so an open stage is exactly transparent
-
-                if (k == 0) { y *= (double) g; continue; }
-                double& s = c.lowState[k];
-                const double v = (y - s) * lowG[k];
-                const double low = v + s;
-                s = low + v;
-                y += ((double) g - 1.0) * (y - low);
-            }
-
-            const auto wet = (float) y;
-            float out = wet;
-            if (delta > 0.0f) out = wet + delta * ((x - wet) - wet);
-            if (bypass >= 1.0f) out = x;
-            else if (bypass > 0.0f) out += bypass * (x - out);
-            io[n][i] = out;
-
-            const float shown = bypass >= 1.0f ? x : wet;   // the display shows the denoised level, also while listening to Delta
-            frameIn = juce::jmax (frameIn, std::abs (x));
-            frameOut = juce::jmax (frameOut, std::abs (shown));
-            frameDet = juce::jmax (frameDet, c.level[0]);
-            energyIn += energyCoeff * ((double) x * x - energyIn);
-            energyOut += energyCoeff * ((double) shown * shown - energyOut);
+            const float* x = io[c] + start;
+            for (int i = 0; i < n; ++i) in[c][i] = std::abs (x[i]) <= std::numeric_limits<float>::max() ? x[i] : 0.0f;   // never let a broken sample into the filters
         }
+        for (int i = 0; i < n; ++i) piece.x[i] = pair ((double) in[0][i], (double) in[1][i]);
 
-        if (++bucketCount >= bucketLength)
+        listen (piece, n);
+        followGains (piece, nc, n);
+        if (piece.moving) turnDown<true> (piece, result, n);
+        else              turnDown<false> (piece, result, n);
+
+        float wet[2][kPiece];
+        for (int i = 0; i < n; ++i) { wet[0][i] = (float) first (result[i]); wet[1][i] = (float) second (result[i]); }
+
+        const bool mixing = bypassAmount.isSmoothing() || deltaAmount.isSmoothing() || bypassAmount.getCurrent() > 0.0f || deltaAmount.getCurrent() > 0.0f;
+        float shown[2][kPiece];
+        const float* display[2] = { wet[0], wet[1] };   // the display shows the denoised level, also while listening to Delta
+        if (! mixing)
+            for (int c = 0; c < nc; ++c) std::copy (wet[c], wet[c] + n, io[c] + start);
+        else
         {
-            bucketCount = 0;
-            bucketIndex = (bucketIndex + 1) % numBuckets;
-            for (int n = 0; n < nc; ++n)
+            for (int i = 0; i < n; ++i)
             {
-                auto& c = ch[(size_t) n];
-                c.recentDb[(size_t) bucketIndex] = st::dsp::fastGainToDb (c.level[0]);
-                if (c.attackBuckets > 0 && --c.attackBuckets == 0) updateThresholds (c);
-                for (size_t k = 0; k < numStages; ++k)
+                const float bypass = bypassAmount.getNext(), delta = deltaAmount.getNext();
+                for (int c = 0; c < nc; ++c)
                 {
-                    c.buckets[k][(size_t) bucketIndex] = 0.0f;
-                    const float held = *std::max_element (c.buckets[k].begin(), c.buckets[k].end());
-                    if (! juce::exactlyEqual (held, c.level[k])) { c.level[k] = held; updateTarget (c, (int) k); }
+                    const float x = in[c][i], w = wet[c][i];
+                    float out = w;
+                    if (delta > 0.0f) out = w + delta * ((x - w) - w);
+                    if (bypass >= 1.0f) out = x;
+                    else if (bypass > 0.0f) out += bypass * (x - out);
+                    io[c][start + i] = out;
+                    shown[c][i] = bypass >= 1.0f ? x : w;
                 }
             }
+            display[0] = shown[0];
+            display[1] = shown[1];
         }
 
-        if (++tickCount >= tickLength)
+        for (int c = 0; c < nc; ++c)
         {
-            tickCount = 0;
-            for (int n = 0; n < nc; ++n) learn (n);
+            frameIn = juce::jmax (frameIn, peakOf (in[c], n));
+            frameOut = juce::jmax (frameOut, peakOf (display[c], n));
+            frameDet = juce::jmax (frameDet, ch[(size_t) c].level[0]);
+        }
+        // running energy before and after (display only); both channels' steps in one
+        {
+            Double2 energy = pair (energyIn, energyOut);
+            const double k = energyCoeff, keep = 1.0 - k;
+            const Double2 a = pair (nc > 1 ? keep * keep : keep), l = pair (nc > 1 ? k * keep : k), r = pair (nc > 1 ? k : 0.0);
+            for (int i = 0; i < n; ++i)
+            {
+                const Double2 left = pair ((double) in[0][i], (double) display[0][i]), right = pair ((double) in[1][i], (double) (nc > 1 ? display[1][i] : 0.0f));
+                energy = energy * a + (l * left * left + r * right * right);
+            }
+            energyIn = first (energy);
+            energyOut = second (energy);
         }
 
-        if (++frameCount >= frameLength)
-        {
-            st::LevelHistory::Frame f;
-            f.inDb = st::dsp::gainToDb (frameIn);
-            f.outDb = st::dsp::gainToDb (frameOut);
-            f.detDb = st::dsp::gainToDb (frameDet);
-            f.grDb = energyIn > 1.0e-12 ? juce::jlimit (-96.0f, 0.0f, st::dsp::powerToDb ((float) (energyOut / energyIn))) : 0.0f;
-            history.push (f);
-            frameCount = 0;
-            frameIn = frameOut = frameDet = 0.0f;
-            for (size_t k = 0; k < numStages; ++k)
-                sharedGain[k].store (nc > 1 ? juce::jmax (ch[0].gain[k], ch[1].gain[k]) : ch[0].gain[k], std::memory_order_relaxed);
-        }
+        finishPiece (nc, n);
+        start += n;
     }
     // the filters' tails (an idle track feeds exact zeros)
-    for (auto& c : ch) for (auto& s : c.lowState) s = st::dsp::flushDenormal (s);
+    for (auto& s : lowState) s = pair (flushDenormal (first (s)), flushDenormal (second (s)));
 }
 
 //==============================================================================

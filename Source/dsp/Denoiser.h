@@ -66,7 +66,6 @@ private:
 
     struct Channel
     {
-        std::array<double, numStages> lowState {};                       // the shelves' one-pole low-passes
         std::array<std::array<float, numBuckets>, numStages> buckets {}; // detector peaks, ~5 ms each
         Stages held {}, level {}, gain {}, target {};
         Stages noiseDb {}, thresholdDb {};
@@ -80,9 +79,11 @@ private:
     int channels = 2;
     Settings settings;
     std::array<Channel, maxChannels> ch;
-    std::array<std::array<st::dsp::Biquad, 2>, numStages> detectors;   // 24 dB/oct high-passes (stages 1..)
-    st::dsp::DcBlocker dcBlocker;                                      // the full-band detector's
-    std::array<double, numStages> lowG {};
+    using Double2 = st::dsp::Double2;   // left and right, worked on together
+    struct HighPass { Double2 b0, b1, b2, a1, a2, z1 = st::dsp::pair (0.0), z2 = z1; };
+    std::array<std::array<HighPass, 2>, numStages> detectors {};                  // 24 dB/oct high-passes (stages 1..)
+    Double2 blockerG = st::dsp::pair (0.0), blockerState = st::dsp::pair (0.0);   // the full-band detector's DC blocker
+    std::array<Double2, numStages> lowG {}, lowState {};                          // the shelves' one-pole low-passes
     float openCoeff = 1.0f, closeCoeff = 1.0f;
     float learnDown = 0.0f, learnUp = 0.0f;
     int bucketLength = 240, bucketCount = 0, bucketIndex = 0;
@@ -101,9 +102,27 @@ private:
     std::atomic<bool> profileRestored { false };
     std::array<std::atomic<float>, numStages> sharedGain {};
 
+    // One piece of a block (no bucket, tick or frame ends inside it)
+    static constexpr int kPiece = 64;
+    static constexpr int kLanes = 2 * numStages;       // a gain per stage and channel: stage 0 left, stage 0 right, stage 1 left, ...
+    struct Piece
+    {
+        alignas (16) Double2 x[kPiece];                // the input
+        alignas (16) Double2 heard[numStages][kPiece]; // what each detector hears
+        alignas (16) float gain[kPiece][(size_t) kLanes];
+        std::array<float, kLanes> loudest;             // per detector
+        bool moving = false;                           // gain[] is filled; otherwise the gains stand still
+    };
+    void listen (Piece&, int numSamples) noexcept;
+    void followGains (Piece&, int numChannels, int numSamples) noexcept;
+    int followEvents (Piece&, int channel, int stage, int numSamples, float start, int attackAt, bool held) noexcept;
+    template <bool moving> void turnDown (const Piece&, Double2* out, int numSamples) noexcept;
+    void finishPiece (int numChannels, int numSamples) noexcept;
+
     void updateThresholds (Channel&) noexcept;
     void updateTarget (Channel&, int stage) noexcept;
-    void detectAttack (Channel&) noexcept;
+    float targetFor (const Channel&, int stage, bool held) const noexcept;
+    bool detectAttack (const Channel&) const noexcept;
     void learn (int channel) noexcept;
     void publish (int channel) noexcept;
 };
