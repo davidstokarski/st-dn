@@ -80,10 +80,13 @@ private:
     Settings settings;
     std::array<Channel, maxChannels> ch;
     using Double2 = st::dsp::Double2;   // left and right, worked on together
-    struct HighPass { Double2 b0, b1, b2, a1, a2, z1 = st::dsp::pair (0.0), z2 = z1; };
-    std::array<std::array<HighPass, 2>, numStages> detectors {};                  // 24 dB/oct high-passes (stages 1..)
-    Double2 blockerG = st::dsp::pair (0.0), blockerState = st::dsp::pair (0.0);   // the full-band detector's DC blocker
-    std::array<Double2, numStages> lowG {}, lowState {};                          // the shelves' one-pole low-passes
+    struct HpCoeffs { double b0 = 1.0, b1 = 0.0, a1 = 0.0, a2 = 0.0; };                // high-pass has b2 == b0
+    std::array<std::array<HpCoeffs, 2>, numStages> detCoeffs {};                       // 24 dB/oct high-passes (stages 1..)
+    std::array<std::array<Double2, 2>, numStages> detZ1 {}, detZ2 {};
+    double blockerG = 0.0;
+    Double2 blockerState = st::dsp::pair (0.0);
+    std::array<st::dsp::BlockPolePlan, numStages> lowPlan {};                          // shelves' one-pole high-pass plans
+    std::array<Double2, numStages> lowState {};                                        // the shelves' one-pole low-passes
     float openCoeff = 1.0f, closeCoeff = 1.0f;
     float learnDown = 0.0f, learnUp = 0.0f;
     int bucketLength = 240, bucketCount = 0, bucketIndex = 0;
@@ -95,6 +98,7 @@ private:
     float frameIn = 0.0f, frameOut = 0.0f, frameDet = 0.0f;
     double energyIn = 0.0, energyOut = 0.0;
     float energyCoeff = 0.0f;
+    double eA = 1.0, eA48 = 1.0, eScale48 = 0.0;
 
     // shared with other threads
     std::array<std::array<std::atomic<float>, numStages>, maxChannels> sharedNoise {}, restoredNoise {};
@@ -103,20 +107,24 @@ private:
     std::array<std::atomic<float>, numStages> sharedGain {};
 
     // One piece of a block (no bucket, tick or frame ends inside it)
-    static constexpr int kPiece = 64;
+    static constexpr int kPiece = 96;
     static constexpr int kLanes = 2 * numStages;       // a gain per stage and channel: stage 0 left, stage 0 right, stage 1 left, ...
     struct Piece
     {
-        alignas (16) Double2 x[kPiece];                // the input
-        alignas (16) Double2 heard[numStages][kPiece]; // what each detector hears
+        alignas (16) Double2 x[kPiece];                         // stereo input (double)
+        alignas (16) float heard[numStages][2 * kPiece];        // what each detector hears (interleaved L, R per sample)
         alignas (16) float gain[kPiece][(size_t) kLanes];
-        std::array<float, kLanes> loudest;             // per detector
-        bool moving = false;                           // gain[] is filled; otherwise the gains stand still
+        std::array<float, kLanes> loudest;                      // per detector
+        bool moving = false;                                    // gain[] is filled; otherwise the gains stand still
+        uint8_t stageSteadyMask = 0;                            // bit k: stage k gain is constant across this piece
+        uint8_t stageOpenMask = 0;                              // bit k: stage k gain is identically 1.0 across this piece
     };
-    void listen (Piece&, int numSamples) noexcept;
+    void listen (Piece&, int numChannels, int numSamples) noexcept;
     void followGains (Piece&, int numChannels, int numSamples) noexcept;
     int followEvents (Piece&, int channel, int stage, int numSamples, float start, int attackAt, bool held) noexcept;
-    template <bool moving> void turnDown (const Piece&, Double2* out, int numSamples) noexcept;
+    bool allStagesOpen (int numChannels) const noexcept;
+    void advanceOpenShelves (const Piece&, int numSamples) noexcept;
+    template <bool moving> void turnDown (const Piece&, Double2* out, int numChannels, int numSamples) noexcept;
     void finishPiece (int numChannels, int numSamples) noexcept;
 
     void updateThresholds (Channel&) noexcept;

@@ -8,7 +8,6 @@ using namespace stdn;
 
 namespace
 {
-    constexpr int kChunk = 64;   // parameter update granularity (samples)
     const juce::Identifier kProfile ("noiseProfile");
 }
 
@@ -32,6 +31,14 @@ StDnProcessor::StDnProcessor()
 
 StDnProcessor::~StDnProcessor() { unregisterInstance(); }
 
+bool StDnProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto in = layouts.getMainInputChannelSet();
+    const auto out = layouts.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo()) return false;
+    return in == out;
+}
+
 void StDnProcessor::updateSettings() noexcept
 {
     dsp::Settings s;
@@ -47,25 +54,30 @@ void StDnProcessor::prepareToPlay (double sampleRate, int)
 {
     prepareShell (sampleRate);
     updateSettings();
+    watcher.mark();
     denoiser.prepare (sampleRate, juce::jlimit (1, 2, getMainBusNumOutputChannels()));
+    prepared.store (true, std::memory_order_release);
     setLatencySamples (0);
 }
 
 void StDnProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
-    juce::ScopedNoDenormals noDenormals;
+    st::dsp::FastNoDenormals noDenormals;
+    if (! prepared.load (std::memory_order_acquire)) return;
     const int total = buffer.getNumSamples();
+    if (total <= 0) return;
+
     auto main = getBusBuffer (buffer, false, 0);
+    for (int c = getMainBusNumInputChannels(); c < main.getNumChannels(); ++c) main.clear (c, 0, total);
     const int channels = juce::jmin (2, main.getNumChannels());
     if (channels == 0) return;
 
     inputMeter.push (main.getArrayOfReadPointers(), channels, total);
-    for (int start = 0; start < total; start += kChunk)
-    {
-        float* io[2] = { main.getWritePointer (0, start), channels > 1 ? main.getWritePointer (1, start) : nullptr };
-        updateSettings();
-        denoiser.process (io, channels, juce::jmin (kChunk, total - start));
-    }
+    if (watcher.take()) updateSettings();
+
+    float* io[2] = { main.getWritePointer (0), channels > 1 ? main.getWritePointer (1) : nullptr };
+    denoiser.process (io, channels, total);
+
     outputMeter.push (main.getArrayOfReadPointers(), channels, total);
 }
 

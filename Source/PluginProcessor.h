@@ -12,6 +12,7 @@ public:
     void releaseResources() override {}
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
 
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
@@ -29,6 +30,8 @@ public:
 private:
     stdn::dsp::Denoiser denoiser;
     struct Refs { st::params::Ref threshold, strength, release, delta, bypass; } refs;
+    st::params::ChangeWatcher watcher { apvts };
+    std::atomic<bool> prepared { false };
 
     void updateSettings() noexcept;
 

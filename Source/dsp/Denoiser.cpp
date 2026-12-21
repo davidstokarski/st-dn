@@ -23,7 +23,7 @@ void Denoiser::prepare (double sampleRate, int numChannels)
     // noise open) and shift the phase of hum, so its peak would no longer be the one the display shows.
     using st::dsp::pair;
     auto onePole = [this] (double hz) { const double g = std::tan (st::dsp::kPi * hz / fs); return g / (1.0 + g); };
-    blockerG = pair (onePole (juce::jlimit (0.01, 0.49 * fs, 25.0)));
+    blockerG = onePole (juce::jlimit (0.01, 0.49 * fs, 25.0));
     for (size_t k = 1; k < numStages; ++k)
     {
         // each detector hears what its shelf turns down
@@ -32,10 +32,10 @@ void Denoiser::prepare (double sampleRate, int numChannels)
         for (size_t s = 0; s < 2; ++s)
         {
             const auto c = st::dsp::BiquadCoeffs::design (st::dsp::BiquadType::highPass, fs, hz, q[s]);
-            auto& f = detectors[k][s];
-            f.b0 = pair (c.b0); f.b1 = pair (c.b1); f.b2 = pair (c.b2); f.a1 = pair (c.a1); f.a2 = pair (c.a2);
+            detCoeffs[k][s] = { c.b0, c.b1, c.a1, c.a2 };
         }
-        lowG[k] = pair (onePole (hz));
+        const double gk = onePole (hz);
+        lowPlan[k].set (1.0 - 2.0 * gk, 2.0 * gk, -(1.0 - gk), 1.0 - gk);
     }
 
     openCoeff = st::dsp::onePoleCoeff (0.1, fs);
@@ -43,8 +43,12 @@ void Denoiser::prepare (double sampleRate, int numChannels)
     learnDown = st::dsp::onePoleCoeff (150.0, 1000.0);
     learnUp = st::dsp::onePoleCoeff (2500.0, 1000.0);
     energyCoeff = st::dsp::onePoleCoeff (15.0, fs);
-    bucketLength = juce::jmax (1, juce::roundToInt (fs * 0.005));
+    const double kE = (double) energyCoeff, keepE = 1.0 - kE;
+    eA = channels > 1 ? keepE * keepE : keepE;
     tickLength = juce::jmax (1, juce::roundToInt (fs * 0.001));
+    eA48 = std::pow (eA, (double) tickLength);
+    eScale48 = (1.0 - eA48) / (double) (tickLength * channels);
+    bucketLength = juce::jmax (1, juce::roundToInt (fs * 0.005));
     frameLength = juce::jmax (1, juce::roundToInt (fs * 0.004));
     history.setFrameRate (fs / (double) frameLength);
     bypassAmount.prepare (fs, 10.0);
@@ -55,7 +59,8 @@ void Denoiser::prepare (double sampleRate, int numChannels)
 void Denoiser::reset() noexcept
 {
     blockerState = st::dsp::pair (0.0);
-    for (auto& stage : detectors) for (auto& f : stage) f.z1 = f.z2 = st::dsp::pair (0.0);
+    for (auto& stage : detZ1) stage.fill (st::dsp::pair (0.0));
+    for (auto& stage : detZ2) stage.fill (st::dsp::pair (0.0));
     lowState.fill (st::dsp::pair (0.0));
     bucketCount = bucketIndex = tickCount = frameCount = 0;
     frameIn = frameOut = frameDet = 0.0f;
@@ -146,51 +151,309 @@ void Denoiser::publish (int channel) noexcept
 }
 
 //==============================================================================
-/** The detectors' filters, all in one loop (they don't depend on each other, so the processor overlaps them), and the
-    loudest sample each of them heard. */
-void Denoiser::listen (Piece& p, int n) noexcept
+/** The detectors' filters in zero-spill parallel groups: Butterworth high-passes satisfy b1 = -2*b0 and b2 = b0,
+    and on ARM64 NEON packing (a1, a2) and (b0_a, b0_b) with indexed-lane FMA keeps 3 stages (6 biquads) in <= 24
+    vector registers with zero stack spills and 1-instruction interleaved float32x2_t peak+store. */
+void Denoiser::listen (Piece& p, int nc, int n) noexcept
 {
     using namespace st::dsp;
-    auto f = detectors;
-    auto s = blockerState;
-    const auto g = blockerG;
-    Double2 loudest[numStages];
-    for (auto& l : loudest) l = pair (0.0);
 
-    for (int i = 0; i < n; ++i)
+    if (nc == 1)
     {
-        const Double2 x = p.x[i];
-        const Double2 v = (x - s) * g;
-        const Double2 low = v + s;
-        s = low + v;
-        const Double2 d = magnitude (roundToFloat (x - low));
-        p.heard[0][i] = d;
-        loudest[0] = larger (loudest[0], d);
-
-        for (size_t k = 1; k < numStages; ++k)
+        // Group A: stage 0 (blocker) + stages (1, 2) packed into Double2 lanes
         {
-            auto &a = f[k][0], &b = f[k][1];
-            const Double2 y = a.b0 * x + a.z1;
-            a.z1 = a.b1 * x - a.a1 * y + a.z2;
-            a.z2 = a.b2 * x - a.a2 * y;
-            const Double2 w = roundToFloat (y);
-            const Double2 z = b.b0 * w + b.z1;
-            b.z1 = b.b1 * w - b.a1 * z + b.z2;
-            b.z2 = b.b2 * w - b.a2 * z;
-            const Double2 h = magnitude (roundToFloat (z));
-            p.heard[k][i] = h;
-            loudest[k] = larger (loudest[k], h);
+            double s0 = first (blockerState);
+            const double g0 = blockerG;
+            const Double2 b0_12a = pair (detCoeffs[1][0].b0, detCoeffs[2][0].b0);
+            const Double2 a1_12a = pair (detCoeffs[1][0].a1, detCoeffs[2][0].a1);
+            const Double2 a2_12a = pair (detCoeffs[1][0].a2, detCoeffs[2][0].a2);
+            const Double2 b0_12b = pair (detCoeffs[1][1].b0, detCoeffs[2][1].b0);
+            const Double2 a1_12b = pair (detCoeffs[1][1].a1, detCoeffs[2][1].a1);
+            const Double2 a2_12b = pair (detCoeffs[1][1].a2, detCoeffs[2][1].a2);
+            Double2 z1_12a = pair (first (detZ1[1][0]), first (detZ1[2][0]));
+            Double2 z2_12a = pair (first (detZ2[1][0]), first (detZ2[2][0]));
+            Double2 z1_12b = pair (first (detZ1[1][1]), first (detZ1[2][1]));
+            Double2 z2_12b = pair (first (detZ2[1][1]), first (detZ2[2][1]));
+            float pk0 = 0.0f;
+            Double2 pk12 = pair (0.0);
+            float* h0 = p.heard[0]; float* h1 = p.heard[1]; float* h2 = p.heard[2];
+
+            for (int i = 0; i < n; ++i)
+            {
+                const double xs = first (p.x[i]);
+                const Double2 xv = pair (xs);
+
+                const double v0 = (xs - s0) * g0, lo0 = v0 + s0; s0 = lo0 + v0;
+                const float d0 = std::abs ((float) (xs - lo0));
+                h0[2 * i] = d0; pk0 = d0 > pk0 ? d0 : pk0;
+
+                const Double2 bx12a = b0_12a * xv;
+                const Double2 y12 = bx12a + z1_12a;
+                z1_12a = (z2_12a - (bx12a + bx12a)) - a1_12a * y12;
+                z2_12a = bx12a - a2_12a * y12;
+                const Double2 w12 = roundToFloat (y12);
+                const Double2 bx12b = b0_12b * w12;
+                const Double2 z12 = bx12b + z1_12b;
+                z1_12b = (z2_12b - (bx12b + bx12b)) - a1_12b * z12;
+                z2_12b = bx12b - a2_12b * z12;
+                const Double2 d12 = magnitude (roundToFloat (z12));
+                h1[2 * i] = (float) first (d12); h2[2 * i] = (float) second (d12);
+                pk12 = larger (pk12, d12);
+            }
+            blockerState = pair (s0, 0.0);
+            detZ1[1][0] = pair (first (z1_12a), 0.0);  detZ2[1][0] = pair (first (z2_12a), 0.0);
+            detZ1[1][1] = pair (first (z1_12b), 0.0);  detZ2[1][1] = pair (first (z2_12b), 0.0);
+            detZ1[2][0] = pair (second (z1_12a), 0.0); detZ2[2][0] = pair (second (z2_12a), 0.0);
+            detZ1[2][1] = pair (second (z1_12b), 0.0); detZ2[2][1] = pair (second (z2_12b), 0.0);
+            p.loudest[0] = pk0; p.loudest[1] = 0.0f;
+            p.loudest[2] = (float) first (pk12);  p.loudest[3] = 0.0f;
+            p.loudest[4] = (float) second (pk12); p.loudest[5] = 0.0f;
         }
+        // Group B: stages (3, 4) packed into Double2 lanes + stage 5 (scalar)
+        {
+            const Double2 b0_34a = pair (detCoeffs[3][0].b0, detCoeffs[4][0].b0);
+            const Double2 a1_34a = pair (detCoeffs[3][0].a1, detCoeffs[4][0].a1);
+            const Double2 a2_34a = pair (detCoeffs[3][0].a2, detCoeffs[4][0].a2);
+            const Double2 b0_34b = pair (detCoeffs[3][1].b0, detCoeffs[4][1].b0);
+            const Double2 a1_34b = pair (detCoeffs[3][1].a1, detCoeffs[4][1].a1);
+            const Double2 a2_34b = pair (detCoeffs[3][1].a2, detCoeffs[4][1].a2);
+            Double2 z1_34a = pair (first (detZ1[3][0]), first (detZ1[4][0]));
+            Double2 z2_34a = pair (first (detZ2[3][0]), first (detZ2[4][0]));
+            Double2 z1_34b = pair (first (detZ1[3][1]), first (detZ1[4][1]));
+            Double2 z2_34b = pair (first (detZ2[3][1]), first (detZ2[4][1]));
+            const double b0_5a = detCoeffs[5][0].b0, a1_5a = detCoeffs[5][0].a1, a2_5a = detCoeffs[5][0].a2;
+            const double b0_5b = detCoeffs[5][1].b0, a1_5b = detCoeffs[5][1].a1, a2_5b = detCoeffs[5][1].a2;
+            double z1_5a = first (detZ1[5][0]), z2_5a = first (detZ2[5][0]);
+            double z1_5b = first (detZ1[5][1]), z2_5b = first (detZ2[5][1]);
+            Double2 pk34 = pair (0.0);
+            float pk5 = 0.0f;
+            float* h3 = p.heard[3]; float* h4 = p.heard[4]; float* h5 = p.heard[5];
+
+            for (int i = 0; i < n; ++i)
+            {
+                const double xs = first (p.x[i]);
+                const Double2 xv = pair (xs);
+
+                const Double2 bx34a = b0_34a * xv;
+                const Double2 y34 = bx34a + z1_34a;
+                z1_34a = (z2_34a - (bx34a + bx34a)) - a1_34a * y34;
+                z2_34a = bx34a - a2_34a * y34;
+                const Double2 w34 = roundToFloat (y34);
+                const Double2 bx34b = b0_34b * w34;
+                const Double2 z34 = bx34b + z1_34b;
+                z1_34b = (z2_34b - (bx34b + bx34b)) - a1_34b * z34;
+                z2_34b = bx34b - a2_34b * z34;
+                const Double2 d34 = magnitude (roundToFloat (z34));
+                h3[2 * i] = (float) first (d34); h4[2 * i] = (float) second (d34);
+                pk34 = larger (pk34, d34);
+
+                const double bx5a = b0_5a * xs;
+                const double y5 = bx5a + z1_5a;
+                z1_5a = (z2_5a - (bx5a + bx5a)) - a1_5a * y5;
+                z2_5a = bx5a - a2_5a * y5;
+                const double w5 = (double) (float) y5;
+                const double bx5b = b0_5b * w5;
+                const double z5 = bx5b + z1_5b;
+                z1_5b = (z2_5b - (bx5b + bx5b)) - a1_5b * z5;
+                z2_5b = bx5b - a2_5b * z5;
+                const float d5 = std::abs ((float) z5);
+                h5[2 * i] = d5; pk5 = d5 > pk5 ? d5 : pk5;
+            }
+            detZ1[3][0] = pair (first (z1_34a), 0.0);  detZ2[3][0] = pair (first (z2_34a), 0.0);
+            detZ1[3][1] = pair (first (z1_34b), 0.0);  detZ2[3][1] = pair (first (z2_34b), 0.0);
+            detZ1[4][0] = pair (second (z1_34a), 0.0); detZ2[4][0] = pair (second (z2_34a), 0.0);
+            detZ1[4][1] = pair (second (z1_34b), 0.0); detZ2[4][1] = pair (second (z2_34b), 0.0);
+            detZ1[5][0] = pair (z1_5a, 0.0); detZ2[5][0] = pair (z2_5a, 0.0);
+            detZ1[5][1] = pair (z1_5b, 0.0); detZ2[5][1] = pair (z2_5b, 0.0);
+            p.loudest[6]  = (float) first (pk34);  p.loudest[7]  = 0.0f;
+            p.loudest[8]  = (float) second (pk34); p.loudest[9]  = 0.0f;
+            p.loudest[10] = pk5; p.loudest[11] = 0.0f;
+        }
+        return;
     }
 
-    for (size_t k = 1; k < numStages; ++k)
-        for (size_t j = 0; j < 2; ++j) { detectors[k][j].z1 = f[k][j].z1; detectors[k][j].z2 = f[k][j].z2; }
-    blockerState = s;
-    for (size_t k = 0; k < numStages; ++k)
+   #if defined (__aarch64__) || defined (_M_ARM64)
+    // Stereo ARM64 NEON: pack {b0_a, b0_b} and {a1, a2} into single Double2 registers via indexed-lane FMA!
+    // Group A (stage 0 + 1 + 2): 19 vector regs (0 spills!). Group B (stage 3 + 4 + 5): 24 vector regs (0 spills!).
     {
-        p.loudest[2 * k] = (float) first (loudest[k]);
-        p.loudest[2 * k + 1] = (float) second (loudest[k]);
+        const float64x2_t g0 = pair (blockerG);
+        float64x2_t s0 = blockerState;
+        const float64x2_t b0_1  = pair (detCoeffs[1][0].b0, detCoeffs[1][1].b0);
+        const float64x2_t a_1a  = pair (detCoeffs[1][0].a1, detCoeffs[1][0].a2);
+        const float64x2_t a_1b  = pair (detCoeffs[1][1].a1, detCoeffs[1][1].a2);
+        const float64x2_t b0_2  = pair (detCoeffs[2][0].b0, detCoeffs[2][1].b0);
+        const float64x2_t a_2a  = pair (detCoeffs[2][0].a1, detCoeffs[2][0].a2);
+        const float64x2_t a_2b  = pair (detCoeffs[2][1].a1, detCoeffs[2][1].a2);
+        float64x2_t z1_1a = detZ1[1][0], z2_1a = detZ2[1][0], z1_1b = detZ1[1][1], z2_1b = detZ2[1][1];
+        float64x2_t z1_2a = detZ1[2][0], z2_2a = detZ2[2][0], z1_2b = detZ1[2][1], z2_2b = detZ2[2][1];
+        float32x2_t pk0 = vdup_n_f32 (0.0f), pk1 = vdup_n_f32 (0.0f), pk2 = vdup_n_f32 (0.0f);
+        float* h0 = p.heard[0]; float* h1 = p.heard[1]; float* h2 = p.heard[2];
+
+        for (int i = 0; i < n; ++i)
+        {
+            const float64x2_t x = p.x[i];
+
+            const float64x2_t v = vmulq_f64 (vsubq_f64 (x, s0), g0);
+            const float64x2_t lo = vaddq_f64 (v, s0);
+            s0 = vaddq_f64 (lo, v);
+            const float32x2_t d0 = vabs_f32 (vcvt_f32_f64 (vsubq_f64 (x, lo)));
+            vst1_f32 (h0 + 2 * i, d0);
+            pk0 = vmax_f32 (pk0, d0);
+
+            const float64x2_t bx1a = vmulq_laneq_f64 (x, b0_1, 0);
+            const float64x2_t y1 = vaddq_f64 (bx1a, z1_1a);
+            z1_1a = vfmsq_laneq_f64 (vsubq_f64 (z2_1a, vaddq_f64 (bx1a, bx1a)), y1, a_1a, 0);
+            z2_1a = vfmsq_laneq_f64 (bx1a, y1, a_1a, 1);
+            const float64x2_t w1 = vcvt_f64_f32 (vcvt_f32_f64 (y1));
+            const float64x2_t bx1b = vmulq_laneq_f64 (w1, b0_1, 1);
+            const float64x2_t z1 = vaddq_f64 (bx1b, z1_1b);
+            z1_1b = vfmsq_laneq_f64 (vsubq_f64 (z2_1b, vaddq_f64 (bx1b, bx1b)), z1, a_1b, 0);
+            z2_1b = vfmsq_laneq_f64 (bx1b, z1, a_1b, 1);
+            const float32x2_t d1 = vabs_f32 (vcvt_f32_f64 (z1));
+            vst1_f32 (h1 + 2 * i, d1);
+            pk1 = vmax_f32 (pk1, d1);
+
+            const float64x2_t bx2a = vmulq_laneq_f64 (x, b0_2, 0);
+            const float64x2_t y2 = vaddq_f64 (bx2a, z1_2a);
+            z1_2a = vfmsq_laneq_f64 (vsubq_f64 (z2_2a, vaddq_f64 (bx2a, bx2a)), y2, a_2a, 0);
+            z2_2a = vfmsq_laneq_f64 (bx2a, y2, a_2a, 1);
+            const float64x2_t w2 = vcvt_f64_f32 (vcvt_f32_f64 (y2));
+            const float64x2_t bx2b = vmulq_laneq_f64 (w2, b0_2, 1);
+            const float64x2_t z2 = vaddq_f64 (bx2b, z1_2b);
+            z1_2b = vfmsq_laneq_f64 (vsubq_f64 (z2_2b, vaddq_f64 (bx2b, bx2b)), z2, a_2b, 0);
+            z2_2b = vfmsq_laneq_f64 (bx2b, z2, a_2b, 1);
+            const float32x2_t d2 = vabs_f32 (vcvt_f32_f64 (z2));
+            vst1_f32 (h2 + 2 * i, d2);
+            pk2 = vmax_f32 (pk2, d2);
+        }
+        blockerState = s0;
+        detZ1[1][0] = z1_1a; detZ2[1][0] = z2_1a; detZ1[1][1] = z1_1b; detZ2[1][1] = z2_1b;
+        detZ1[2][0] = z1_2a; detZ2[2][0] = z2_2a; detZ1[2][1] = z1_2b; detZ2[2][1] = z2_2b;
+        vst1_f32 (&p.loudest[0], pk0);
+        vst1_f32 (&p.loudest[2], pk1);
+        vst1_f32 (&p.loudest[4], pk2);
     }
+    {
+        const float64x2_t b0_3 = pair (detCoeffs[3][0].b0, detCoeffs[3][1].b0);
+        const float64x2_t a_3a = pair (detCoeffs[3][0].a1, detCoeffs[3][0].a2);
+        const float64x2_t a_3b = pair (detCoeffs[3][1].a1, detCoeffs[3][1].a2);
+        const float64x2_t b0_4 = pair (detCoeffs[4][0].b0, detCoeffs[4][1].b0);
+        const float64x2_t a_4a = pair (detCoeffs[4][0].a1, detCoeffs[4][0].a2);
+        const float64x2_t a_4b = pair (detCoeffs[4][1].a1, detCoeffs[4][1].a2);
+        const float64x2_t b0_5 = pair (detCoeffs[5][0].b0, detCoeffs[5][1].b0);
+        const float64x2_t a_5a = pair (detCoeffs[5][0].a1, detCoeffs[5][0].a2);
+        const float64x2_t a_5b = pair (detCoeffs[5][1].a1, detCoeffs[5][1].a2);
+        float64x2_t z1_3a = detZ1[3][0], z2_3a = detZ2[3][0], z1_3b = detZ1[3][1], z2_3b = detZ2[3][1];
+        float64x2_t z1_4a = detZ1[4][0], z2_4a = detZ2[4][0], z1_4b = detZ1[4][1], z2_4b = detZ2[4][1];
+        float64x2_t z1_5a = detZ1[5][0], z2_5a = detZ2[5][0], z1_5b = detZ1[5][1], z2_5b = detZ2[5][1];
+        float32x2_t pk3 = vdup_n_f32 (0.0f), pk4 = vdup_n_f32 (0.0f), pk5 = vdup_n_f32 (0.0f);
+        float* h3 = p.heard[3]; float* h4 = p.heard[4]; float* h5 = p.heard[5];
+
+        for (int i = 0; i < n; ++i)
+        {
+            const float64x2_t x = p.x[i];
+
+            const float64x2_t bx3a = vmulq_laneq_f64 (x, b0_3, 0);
+            const float64x2_t y3 = vaddq_f64 (bx3a, z1_3a);
+            z1_3a = vfmsq_laneq_f64 (vsubq_f64 (z2_3a, vaddq_f64 (bx3a, bx3a)), y3, a_3a, 0);
+            z2_3a = vfmsq_laneq_f64 (bx3a, y3, a_3a, 1);
+            const float64x2_t w3 = vcvt_f64_f32 (vcvt_f32_f64 (y3));
+            const float64x2_t bx3b = vmulq_laneq_f64 (w3, b0_3, 1);
+            const float64x2_t z3 = vaddq_f64 (bx3b, z1_3b);
+            z1_3b = vfmsq_laneq_f64 (vsubq_f64 (z2_3b, vaddq_f64 (bx3b, bx3b)), z3, a_3b, 0);
+            z2_3b = vfmsq_laneq_f64 (bx3b, z3, a_3b, 1);
+            const float32x2_t d3 = vabs_f32 (vcvt_f32_f64 (z3));
+            vst1_f32 (h3 + 2 * i, d3);
+            pk3 = vmax_f32 (pk3, d3);
+
+            const float64x2_t bx4a = vmulq_laneq_f64 (x, b0_4, 0);
+            const float64x2_t y4 = vaddq_f64 (bx4a, z1_4a);
+            z1_4a = vfmsq_laneq_f64 (vsubq_f64 (z2_4a, vaddq_f64 (bx4a, bx4a)), y4, a_4a, 0);
+            z2_4a = vfmsq_laneq_f64 (bx4a, y4, a_4a, 1);
+            const float64x2_t w4 = vcvt_f64_f32 (vcvt_f32_f64 (y4));
+            const float64x2_t bx4b = vmulq_laneq_f64 (w4, b0_4, 1);
+            const float64x2_t z4 = vaddq_f64 (bx4b, z1_4b);
+            z1_4b = vfmsq_laneq_f64 (vsubq_f64 (z2_4b, vaddq_f64 (bx4b, bx4b)), z4, a_4b, 0);
+            z2_4b = vfmsq_laneq_f64 (bx4b, z4, a_4b, 1);
+            const float32x2_t d4 = vabs_f32 (vcvt_f32_f64 (z4));
+            vst1_f32 (h4 + 2 * i, d4);
+            pk4 = vmax_f32 (pk4, d4);
+
+            const float64x2_t bx5a = vmulq_laneq_f64 (x, b0_5, 0);
+            const float64x2_t y5 = vaddq_f64 (bx5a, z1_5a);
+            z1_5a = vfmsq_laneq_f64 (vsubq_f64 (z2_5a, vaddq_f64 (bx5a, bx5a)), y5, a_5a, 0);
+            z2_5a = vfmsq_laneq_f64 (bx5a, y5, a_5a, 1);
+            const float64x2_t w5 = vcvt_f64_f32 (vcvt_f32_f64 (y5));
+            const float64x2_t bx5b = vmulq_laneq_f64 (w5, b0_5, 1);
+            const float64x2_t z5 = vaddq_f64 (bx5b, z1_5b);
+            z1_5b = vfmsq_laneq_f64 (vsubq_f64 (z2_5b, vaddq_f64 (bx5b, bx5b)), z5, a_5b, 0);
+            z2_5b = vfmsq_laneq_f64 (bx5b, z5, a_5b, 1);
+            const float32x2_t d5 = vabs_f32 (vcvt_f32_f64 (z5));
+            vst1_f32 (h5 + 2 * i, d5);
+            pk5 = vmax_f32 (pk5, d5);
+        }
+        detZ1[3][0] = z1_3a; detZ2[3][0] = z2_3a; detZ1[3][1] = z1_3b; detZ2[3][1] = z2_3b;
+        detZ1[4][0] = z1_4a; detZ2[4][0] = z2_4a; detZ1[4][1] = z1_4b; detZ2[4][1] = z2_4b;
+        detZ1[5][0] = z1_5a; detZ2[5][0] = z2_5a; detZ1[5][1] = z1_5b; detZ2[5][1] = z2_5b;
+        vst1_f32 (&p.loudest[6],  pk3);
+        vst1_f32 (&p.loudest[8],  pk4);
+        vst1_f32 (&p.loudest[10], pk5);
+    }
+   #else
+    // Portable stereo (x86_64/SSE2): 2 stages per group to fit comfortably in 16 XMM registers
+    {
+        const Double2 g0 = pair (blockerG);
+        Double2 s0 = blockerState, pk0 = pair (0.0);
+        const Double2 b0_1a = pair (detCoeffs[1][0].b0), a1_1a = pair (detCoeffs[1][0].a1), a2_1a = pair (detCoeffs[1][0].a2);
+        const Double2 b0_1b = pair (detCoeffs[1][1].b0), a1_1b = pair (detCoeffs[1][1].a1), a2_1b = pair (detCoeffs[1][1].a2);
+        Double2 z1_1a = detZ1[1][0], z2_1a = detZ2[1][0], z1_1b = detZ1[1][1], z2_1b = detZ2[1][1], pk1 = pair (0.0);
+        float* h0 = p.heard[0]; float* h1 = p.heard[1];
+        for (int i = 0; i < n; ++i)
+        {
+            const Double2 x = p.x[i];
+            const Double2 v = (x - s0) * g0, lo = v + s0; s0 = lo + v;
+            const Double2 d0 = magnitude (roundToFloat (x - lo));
+            h0[2 * i] = (float) first (d0); h0[2 * i + 1] = (float) second (d0);
+            pk0 = larger (pk0, d0);
+
+            const Double2 bx1a = b0_1a * x, y1 = bx1a + z1_1a;
+            z1_1a = (z2_1a - (bx1a + bx1a)) - a1_1a * y1;
+            z2_1a = bx1a - a2_1a * y1;
+            const Double2 w1 = roundToFloat (y1), bx1b = b0_1b * w1, z1 = bx1b + z1_1b;
+            z1_1b = (z2_1b - (bx1b + bx1b)) - a1_1b * z1;
+            z2_1b = bx1b - a2_1b * z1;
+            const Double2 d1 = magnitude (roundToFloat (z1));
+            h1[2 * i] = (float) first (d1); h1[2 * i + 1] = (float) second (d1);
+            pk1 = larger (pk1, d1);
+        }
+        blockerState = s0;
+        detZ1[1][0] = z1_1a; detZ2[1][0] = z2_1a; detZ1[1][1] = z1_1b; detZ2[1][1] = z2_1b;
+        p.loudest[0] = (float) first (pk0); p.loudest[1] = (float) second (pk0);
+        p.loudest[2] = (float) first (pk1); p.loudest[3] = (float) second (pk1);
+    }
+    for (size_t k = 2; k < numStages; ++k)
+    {
+        const Double2 b0a = pair (detCoeffs[k][0].b0), a1a = pair (detCoeffs[k][0].a1), a2a = pair (detCoeffs[k][0].a2);
+        const Double2 b0b = pair (detCoeffs[k][1].b0), a1b = pair (detCoeffs[k][1].a1), a2b = pair (detCoeffs[k][1].a2);
+        Double2 z1a = detZ1[k][0], z2a = detZ2[k][0], z1b = detZ1[k][1], z2b = detZ2[k][1], pk = pair (0.0);
+        float* hk = p.heard[k];
+        for (int i = 0; i < n; ++i)
+        {
+            const Double2 x = p.x[i];
+            const Double2 bxa = b0a * x, y = bxa + z1a;
+            z1a = (z2a - (bxa + bxa)) - a1a * y;
+            z2a = bxa - a2a * y;
+            const Double2 w = roundToFloat (y), bxb = b0b * w, z = bxb + z1b;
+            z1b = (z2b - (bxb + bxb)) - a1b * z;
+            z2b = bxb - a2b * z;
+            const Double2 d = magnitude (roundToFloat (z));
+            hk[2 * i] = (float) first (d); hk[2 * i + 1] = (float) second (d);
+            pk = larger (pk, d);
+        }
+        detZ1[k][0] = z1a; detZ2[k][0] = z2a; detZ1[k][1] = z1b; detZ2[k][1] = z2b;
+        p.loudest[2 * k] = (float) first (pk); p.loudest[2 * k + 1] = (float) second (pk);
+    }
+   #endif
 }
 
 /** One stage of one channel sample by sample: its detector rises to a new level, or a pick attack (at sample `attackAt`, if
@@ -201,14 +464,15 @@ int Denoiser::followEvents (Piece& p, int channel, int stage, int n, float start
     const auto k = (size_t) stage;
     const size_t lane = 2 * k + (size_t) channel;
     auto& bucket = c.buckets[k][(size_t) bucketIndex];
+    const float* heard = p.heard[k] + channel;
+    const float attackFloorDb = stage == 0 ? juce::jmax (settings.thresholdDb, *std::min_element (c.recentDb.begin(), c.recentDb.end()) + kAttackRiseDb) : 0.0f;
     float g = start, t = c.target[k];
 
     for (int i = 0; i < n; ++i)
     {
         // an attack opens the stage at once: the signal is only as loud as the threshold here, so the step is inaudible
         if (i == attackAt) { held = true; t = g = 1.0f; }
-        const auto& heard = p.heard[k][i];
-        const auto d = (float) (channel == 0 ? st::dsp::first (heard) : st::dsp::second (heard));
+        const float d = heard[2 * i];
         if (d > bucket)
         {
             bucket = d;
@@ -216,7 +480,7 @@ int Denoiser::followEvents (Piece& p, int channel, int stage, int n, float start
             {
                 c.level[k] = d;
                 t = targetFor (c, stage, held);
-                if (stage == 0 && detectAttack (c))
+                if (stage == 0 && st::dsp::fastGainToDb (d) >= attackFloorDb)
                 {
                     if (attackAt < 0) attackAt = i;
                     held = true;
@@ -240,7 +504,10 @@ void Denoiser::followGains (Piece& p, int nc, int n) noexcept
     alignas (16) std::array<float, kLanes> start, target, coeff, end;
     std::array<bool, kLanes> events {};
     p.moving = false;
+    uint8_t steadyMask = 0, openMask = 0;
     for (size_t k = 0; k < numStages; ++k)
+    {
+        bool stSteady = true, stOpen = true;
         for (size_t c = 0; c < 2; ++c)
         {
             const size_t lane = 2 * k + c;
@@ -254,8 +521,15 @@ void Denoiser::followGains (Piece& p, int nc, int n) noexcept
             events[lane] = p.loudest[lane] > ch[c].level[k];
             auto& bucket = ch[c].buckets[k][(size_t) bucketIndex];
             if (! events[lane]) bucket = juce::jmax (bucket, p.loudest[lane]);
-            if (events[lane] || ! juce::exactlyEqual (g, t)) p.moving = true;
+            const bool laneMoving = events[lane] || ! juce::exactlyEqual (g, t);
+            if (laneMoving) { p.moving = true; stSteady = false; stOpen = false; }
+            else if (! juce::exactlyEqual (g, 1.0f)) stOpen = false;
         }
+        if (stSteady) steadyMask |= (uint8_t) (1u << k);
+        if (stOpen)   openMask   |= (uint8_t) (1u << k);
+    }
+    p.stageSteadyMask = steadyMask;
+    p.stageOpenMask = openMask;
     if (! p.moving) return;
 
     // the targets stand still for most of them
@@ -281,45 +555,243 @@ void Denoiser::followGains (Piece& p, int nc, int n) noexcept
         {
             const auto lane = (size_t) (2 * k + c);
             const bool lands = std::abs (target[lane] - end[lane]) < 1.0e-5f && ! juce::exactlyEqual (start[lane], target[lane]);
-            if (events[lane] || lands || attackAt >= 0) attackAt = followEvents (p, c, k, n, start[lane], attackAt, held);
+            if (events[lane] || lands || attackAt >= 0)
+            {
+                attackAt = followEvents (p, c, k, n, start[lane], attackAt, held);
+                p.stageSteadyMask &= (uint8_t) ~(1u << k);
+                p.stageOpenMask   &= (uint8_t) ~(1u << k);
+            }
             else channel.gain[(size_t) k] = end[lane];
         }
         if (attackAt >= 0) channel.attackBuckets = kAttackBuckets;
     }
 }
 
-/** The audio: a gain, then five first-order high shelves in series. */
-template <bool moving>
-void Denoiser::turnDown (const Piece& p, Double2* out, int n) noexcept
+bool Denoiser::allStagesOpen (int nc) const noexcept
+{
+    for (size_t k = 0; k < numStages; ++k)
+    {
+        if (! juce::exactlyEqual (ch[0].gain[k], 1.0f)) return false;
+        if (nc > 1 && ! juce::exactlyEqual (ch[1].gain[k], 1.0f)) return false;
+    }
+    return true;
+}
+
+void Denoiser::advanceOpenShelves (const Piece& p, int n) noexcept
 {
     using namespace st::dsp;
-    auto s = lowState;
-    const auto lg = lowG;
-    const Double2 one = pair (1.0);
-    std::array<Double2, numStages> still;
-    for (size_t k = 0; k < numStages; ++k)
-        still[k] = pair ((double) ch[0].gain[k], (double) ch[1].gain[k]) - (k == 0 ? pair (0.0) : one);
-
+    // All 5 shelves at 0 dB: output == p.x bit-for-bit; advance all 5 independent 1-pole states in ONE pass over p.x!
+   #if defined (__aarch64__) || defined (_M_ARM64)
+    const float64x2_t ab1 = pair (lowPlan[1].a, lowPlan[1].b);
+    const float64x2_t ab2 = pair (lowPlan[2].a, lowPlan[2].b);
+    const float64x2_t ab3 = pair (lowPlan[3].a, lowPlan[3].b);
+    const float64x2_t ab4 = pair (lowPlan[4].a, lowPlan[4].b);
+    const float64x2_t ab5 = pair (lowPlan[5].a, lowPlan[5].b);
+    float64x2_t s1 = lowState[1], s2 = lowState[2], s3 = lowState[3], s4 = lowState[4], s5 = lowState[5];
     for (int i = 0; i < n; ++i)
     {
-        auto change = [&] (size_t k)
-        {
-            if constexpr (! moving) return still[k];
-            else if (k == 0) return pair ((double) p.gain[i][0], (double) p.gain[i][1]);
-            else return pair ((double) p.gain[i][2 * k], (double) p.gain[i][2 * k + 1]) - one;
-        };
-        Double2 y = p.x[i];
-        y *= change (0);
-        for (size_t k = 1; k < numStages; ++k)
-        {
-            const Double2 v = (y - s[k]) * lg[k];
-            const Double2 low = v + s[k];
-            s[k] = low + v;
-            y += change (k) * (y - low);
-        }
-        out[i] = y;
+        const float64x2_t x = p.x[i];
+        s1 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, ab1, 1), s1, ab1, 0);
+        s2 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, ab2, 1), s2, ab2, 0);
+        s3 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, ab3, 1), s3, ab3, 0);
+        s4 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, ab4, 1), s4, ab4, 0);
+        s5 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, ab5, 1), s5, ab5, 0);
     }
-    lowState = s;
+    lowState[1] = s1; lowState[2] = s2; lowState[3] = s3; lowState[4] = s4; lowState[5] = s5;
+   #else
+    const Double2 a1 = pair (lowPlan[1].a), b1 = pair (lowPlan[1].b);
+    const Double2 a2 = pair (lowPlan[2].a), b2 = pair (lowPlan[2].b);
+    const Double2 a3 = pair (lowPlan[3].a), b3 = pair (lowPlan[3].b);
+    const Double2 a4 = pair (lowPlan[4].a), b4 = pair (lowPlan[4].b);
+    const Double2 a5 = pair (lowPlan[5].a), b5 = pair (lowPlan[5].b);
+    Double2 s1 = lowState[1], s2 = lowState[2], s3 = lowState[3], s4 = lowState[4], s5 = lowState[5];
+    for (int i = 0; i < n; ++i)
+    {
+        const Double2 x = p.x[i];
+        s1 = a1 * s1 + b1 * x;
+        s2 = a2 * s2 + b2 * x;
+        s3 = a3 * s3 + b3 * x;
+        s4 = a4 * s4 + b4 * x;
+        s5 = a5 * s5 + b5 * x;
+    }
+    lowState[1] = s1; lowState[2] = s2; lowState[3] = s3; lowState[4] = s4; lowState[5] = s5;
+   #endif
+}
+
+/** The audio: a gain, then five first-order high shelves in series.
+    Because each shelf's 1-pole high-pass response `hp = y - low` is time-invariant, BlockPolePlan runs 4-sample
+    parallel BOTH when gains are steady AND when gains are moving! */
+template <bool moving>
+void Denoiser::turnDown (const Piece& p, Double2* out, int nc, int n) noexcept
+{
+    using namespace st::dsp;
+    auto loadGain2 = [] (const float* ptr) noexcept -> Double2
+    {
+       #if defined (__aarch64__) || defined (_M_ARM64)
+        return vcvt_f64_f32 (vld1_f32 (ptr));
+       #else
+        return pair ((double) ptr[0], (double) ptr[1]);
+       #endif
+    };
+
+    const Double2 one = pair (1.0);
+    // Fuse stage 0 directly into shelf 1 when stage 0 is open (eliminates memcpy(out, p.x) completely!)
+    const bool s0Open = (p.stageOpenMask & 1u) != 0;
+    const Double2* src1 = s0Open ? p.x : out;
+    if (! s0Open)
+    {
+        if (! moving || (p.stageSteadyMask & 1u))
+        {
+            const Double2 vg0 = pair ((double) ch[0].gain[0], nc > 1 ? (double) ch[1].gain[0] : 0.0);
+            for (int i = 0; i < n; ++i) out[i] = p.x[i] * vg0;
+        }
+        else
+            for (int i = 0; i < n; ++i) out[i] = p.x[i] * loadGain2 (p.gain[i]);
+    }
+    bool outWritten = ! s0Open;
+
+    for (size_t k = 1; k < numStages; ++k)
+    {
+        const Double2* inPtr = outWritten ? out : src1;
+        const auto& pl = lowPlan[k];
+        Double2 s = lowState[k];
+        int i = 0;
+
+        if (p.stageOpenMask & (1u << k))
+        {
+           #if defined (__aarch64__) || defined (_M_ARM64)
+            const float64x2_t vA4B = pair (pl.a4, pl.b), vG01 = pair (pl.g0, pl.g1), vG2A = pair (pl.g2, pl.a);
+            for (; i + 4 <= n; i += 4)
+            {
+                const float64x2_t u = vaddq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (inPtr[i], vG01, 0), inPtr[i + 1], vG01, 1),
+                                                 vfmaq_laneq_f64 (vmulq_laneq_f64 (inPtr[i + 2], vG2A, 0), inPtr[i + 3], vA4B, 1));
+                s = vfmaq_laneq_f64 (u, s, vA4B, 0);
+            }
+            for (; i < n; ++i) s = vfmaq_laneq_f64 (vmulq_laneq_f64 (inPtr[i], vA4B, 1), s, vG2A, 1);
+           #else
+            const Double2 vA4 = pair (pl.a4), vG0 = pair (pl.g0), vG1 = pair (pl.g1), vG2 = pair (pl.g2), vB = pair (pl.b), vA = pair (pl.a);
+            for (; i + 4 <= n; i += 4)
+                s = ((vG0 * inPtr[i] + vG1 * inPtr[i + 1]) + (vG2 * inPtr[i + 2] + vB * inPtr[i + 3])) + vA4 * s;
+            for (; i < n; ++i)
+                s = vA * s + vB * inPtr[i];
+           #endif
+        }
+        else if (! moving || (p.stageSteadyMask & (1u << k)))
+        {
+            const Double2 chg = pair ((double) ch[0].gain[k] - 1.0, nc > 1 ? (double) ch[1].gain[k] - 1.0 : 0.0);
+           #if defined (__aarch64__) || defined (_M_ARM64)
+            const float64x2_t vA4B = pair (pl.a4, pl.b), vG01 = pair (pl.g0, pl.g1), vG2D = pair (pl.g2, pl.d);
+            const float64x2_t vC01 = pair (pl.c, pl.c1), vC23 = pair (pl.c2, pl.c3), vH12 = pair (pl.h1, pl.h2), vH3A = pair (pl.h3, pl.a);
+            for (; i + 4 <= n; i += 4)
+            {
+                const float64x2_t x0 = inPtr[i], x1 = inPtr[i + 1], x2 = inPtr[i + 2], x3 = inPtr[i + 3];
+                const float64x2_t hp0 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vG2D, 1), s, vC01, 0);
+                const float64x2_t hp1 = vfmaq_laneq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vH12, 0), x1, vG2D, 1), s, vC01, 1);
+                const float64x2_t hp2 = vfmaq_laneq_f64 (vfmaq_laneq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vH12, 1), x1, vH12, 0), x2, vG2D, 1), s, vC23, 0);
+                const float64x2_t hp3 = vfmaq_laneq_f64 (vaddq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vH3A, 0), x1, vH12, 1),
+                                                                    vfmaq_laneq_f64 (vmulq_laneq_f64 (x2, vH12, 0), x3, vG2D, 1)), s, vC23, 1);
+                const float64x2_t u = vaddq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vG01, 0), x1, vG01, 1),
+                                                 vfmaq_laneq_f64 (vmulq_laneq_f64 (x2, vG2D, 0), x3, vA4B, 1));
+                s = vfmaq_laneq_f64 (u, s, vA4B, 0);
+                out[i]     = vfmaq_f64 (x0, chg, hp0);
+                out[i + 1] = vfmaq_f64 (x1, chg, hp1);
+                out[i + 2] = vfmaq_f64 (x2, chg, hp2);
+                out[i + 3] = vfmaq_f64 (x3, chg, hp3);
+            }
+            for (; i < n; ++i)
+            {
+                const float64x2_t x = inPtr[i];
+                const float64x2_t hp = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, vG2D, 1), s, vC01, 0);
+                s = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, vA4B, 1), s, vH3A, 1);
+                out[i] = vfmaq_f64 (x, chg, hp);
+            }
+           #else
+            const Double2 vA4 = pair (pl.a4), vG0 = pair (pl.g0), vG1 = pair (pl.g1), vG2 = pair (pl.g2), vB = pair (pl.b), vA = pair (pl.a);
+            const Double2 vC0 = pair (pl.c), vC1 = pair (pl.c1), vC2 = pair (pl.c2), vC3 = pair (pl.c3);
+            const Double2 vD = pair (pl.d), vH1 = pair (pl.h1), vH2 = pair (pl.h2), vH3 = pair (pl.h3);
+            for (; i + 4 <= n; i += 4)
+            {
+                const Double2 x0 = inPtr[i], x1 = inPtr[i + 1], x2 = inPtr[i + 2], x3 = inPtr[i + 3];
+                const Double2 hp0 = vD * x0 + vC0 * s;
+                const Double2 hp1 = (vH1 * x0 + vD * x1) + vC1 * s;
+                const Double2 hp2 = ((vH2 * x0 + vH1 * x1) + vD * x2) + vC2 * s;
+                const Double2 hp3 = ((vH3 * x0 + vH2 * x1) + (vH1 * x2 + vD * x3)) + vC3 * s;
+                s = ((vG0 * x0 + vG1 * x1) + (vG2 * x2 + vB * x3)) + vA4 * s;
+                out[i]     = x0 + chg * hp0;
+                out[i + 1] = x1 + chg * hp1;
+                out[i + 2] = x2 + chg * hp2;
+                out[i + 3] = x3 + chg * hp3;
+            }
+            for (; i < n; ++i)
+            {
+                const Double2 x = inPtr[i];
+                const Double2 hp = vC0 * s + vD * x;
+                s = vA * s + vB * x;
+                out[i] = x + chg * hp;
+            }
+           #endif
+            outWritten = true;
+        }
+        else
+        {
+            const size_t off = 2 * k;
+           #if defined (__aarch64__) || defined (_M_ARM64)
+            const float64x2_t vA4B = pair (pl.a4, pl.b), vG01 = pair (pl.g0, pl.g1), vG2D = pair (pl.g2, pl.d);
+            const float64x2_t vC01 = pair (pl.c, pl.c1), vC23 = pair (pl.c2, pl.c3), vH12 = pair (pl.h1, pl.h2), vH3A = pair (pl.h3, pl.a);
+            for (; i + 4 <= n; i += 4)
+            {
+                const float64x2_t x0 = inPtr[i], x1 = inPtr[i + 1], x2 = inPtr[i + 2], x3 = inPtr[i + 3];
+                const float64x2_t hp0 = vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vG2D, 1), s, vC01, 0);
+                const float64x2_t hp1 = vfmaq_laneq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vH12, 0), x1, vG2D, 1), s, vC01, 1);
+                const float64x2_t hp2 = vfmaq_laneq_f64 (vfmaq_laneq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vH12, 1), x1, vH12, 0), x2, vG2D, 1), s, vC23, 0);
+                const float64x2_t hp3 = vfmaq_laneq_f64 (vaddq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vH3A, 0), x1, vH12, 1),
+                                                                    vfmaq_laneq_f64 (vmulq_laneq_f64 (x2, vH12, 0), x3, vG2D, 1)), s, vC23, 1);
+                const float64x2_t u = vaddq_f64 (vfmaq_laneq_f64 (vmulq_laneq_f64 (x0, vG01, 0), x1, vG01, 1),
+                                                 vfmaq_laneq_f64 (vmulq_laneq_f64 (x2, vG2D, 0), x3, vA4B, 1));
+                s = vfmaq_laneq_f64 (u, s, vA4B, 0);
+                out[i]     = vfmaq_f64 (x0, vsubq_f64 (loadGain2 (p.gain[i]     + off), one), hp0);
+                out[i + 1] = vfmaq_f64 (x1, vsubq_f64 (loadGain2 (p.gain[i + 1] + off), one), hp1);
+                out[i + 2] = vfmaq_f64 (x2, vsubq_f64 (loadGain2 (p.gain[i + 2] + off), one), hp2);
+                out[i + 3] = vfmaq_f64 (x3, vsubq_f64 (loadGain2 (p.gain[i + 3] + off), one), hp3);
+            }
+            for (; i < n; ++i)
+            {
+                const float64x2_t x = inPtr[i];
+                const float64x2_t hp = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, vG2D, 1), s, vC01, 0);
+                s = vfmaq_laneq_f64 (vmulq_laneq_f64 (x, vA4B, 1), s, vH3A, 1);
+                out[i] = vfmaq_f64 (x, vsubq_f64 (loadGain2 (p.gain[i] + off), one), hp);
+            }
+           #else
+            const Double2 vA4 = pair (pl.a4), vG0 = pair (pl.g0), vG1 = pair (pl.g1), vG2 = pair (pl.g2), vB = pair (pl.b), vA = pair (pl.a);
+            const Double2 vC0 = pair (pl.c), vC1 = pair (pl.c1), vC2 = pair (pl.c2), vC3 = pair (pl.c3);
+            const Double2 vD = pair (pl.d), vH1 = pair (pl.h1), vH2 = pair (pl.h2), vH3 = pair (pl.h3);
+            for (; i + 4 <= n; i += 4)
+            {
+                const Double2 x0 = inPtr[i], x1 = inPtr[i + 1], x2 = inPtr[i + 2], x3 = inPtr[i + 3];
+                const Double2 hp0 = vD * x0 + vC0 * s;
+                const Double2 hp1 = (vH1 * x0 + vD * x1) + vC1 * s;
+                const Double2 hp2 = ((vH2 * x0 + vH1 * x1) + vD * x2) + vC2 * s;
+                const Double2 hp3 = ((vH3 * x0 + vH2 * x1) + (vH1 * x2 + vD * x3)) + vC3 * s;
+                s = ((vG0 * x0 + vG1 * x1) + (vG2 * x2 + vB * x3)) + vA4 * s;
+                out[i]     = x0 + (loadGain2 (p.gain[i]     + off) - one) * hp0;
+                out[i + 1] = x1 + (loadGain2 (p.gain[i + 1] + off) - one) * hp1;
+                out[i + 2] = x2 + (loadGain2 (p.gain[i + 2] + off) - one) * hp2;
+                out[i + 3] = x3 + (loadGain2 (p.gain[i + 3] + off) - one) * hp3;
+            }
+            for (; i < n; ++i)
+            {
+                const Double2 x = inPtr[i];
+                const Double2 hp = vC0 * s + vD * x;
+                s = vA * s + vB * x;
+                out[i] = x + (loadGain2 (p.gain[i] + off) - one) * hp;
+            }
+           #endif
+            outWritten = true;
+        }
+        lowState[k] = s;
+    }
+    if (! outWritten)
+        std::memcpy (out, p.x, (size_t) n * sizeof (Double2));
 }
 
 /** What happens every bucket, millisecond and display frame. */
@@ -380,78 +852,212 @@ void Denoiser::process (float* const* io, int numChannels, int numSamples) noexc
         }
 
     const int nc = juce::jmin (numChannels, channels);
+    if (nc <= 0 || numSamples <= 0) return;
+
+    // Fast SIMD sanitization across the whole block once
+    for (int c = 0; c < nc; ++c)
+    {
+        float* x = io[c];
+        Float4 acc = four (0.0f);
+        int i = 0;
+        for (; i + 4 <= numSamples; i += 4) acc += load4 (x + i);
+        float sum = lane (acc, 0) + lane (acc, 1) + lane (acc, 2) + lane (acc, 3);
+        for (; i < numSamples; ++i) sum += x[i];
+        if (! std::isfinite (sum))
+            for (int k = 0; k < numSamples; ++k)
+                if (! std::isfinite (x[k])) x[k] = 0.0f;
+    }
+
     Piece piece;
-    Double2 result[kPiece];
+    alignas (16) Double2 result[kPiece];
     for (int start = 0; start < numSamples;)
     {
         // never across the end of a bucket, tick or display frame
         const int n = juce::jmin (juce::jmin (numSamples - start, (int) kPiece),
                                   juce::jmin (bucketLength - bucketCount, tickLength - tickCount, frameLength - frameCount));
-        float in[2][kPiece] {};
-        for (int c = 0; c < nc; ++c)
+        const float* in0 = io[0] + start;
+        const float* in1 = nc > 1 ? io[1] + start : nullptr;
+
+        float pieceInPeak = 0.0f;
+        float pieceInSq = 0.0f;
+        if (nc > 1)
         {
-            const float* x = io[c] + start;
-            for (int i = 0; i < n; ++i) in[c][i] = std::abs (x[i]) <= std::numeric_limits<float>::max() ? x[i] : 0.0f;   // never let a broken sample into the filters
+            Float4 vMax = four (0.0f), vSq = four (0.0f);
+            int i = 0;
+            for (; i + 4 <= n; i += 4)
+            {
+                const Float4 vl = load4 (in0 + i), vr = load4 (in1 + i);
+                vMax = larger (vMax, larger (magnitude (vl), magnitude (vr)));
+                vSq += vl * vl + vr * vr;
+                Double2 l01, l23, r01, r23;
+                widen (vl, l01, l23);
+                widen (vr, r01, r23);
+                piece.x[i]     = zipLow  (l01, r01);
+                piece.x[i + 1] = zipHigh (l01, r01);
+                piece.x[i + 2] = zipLow  (l23, r23);
+                piece.x[i + 3] = zipHigh (l23, r23);
+            }
+            pieceInPeak = largest (vMax);
+            pieceInSq = sum (vSq);
+            for (; i < n; ++i)
+            {
+                piece.x[i] = pair ((double) in0[i], (double) in1[i]);
+                pieceInPeak = juce::jmax (pieceInPeak, juce::jmax (std::abs (in0[i]), std::abs (in1[i])));
+                pieceInSq += in0[i] * in0[i] + in1[i] * in1[i];
+            }
         }
-        for (int i = 0; i < n; ++i) piece.x[i] = pair ((double) in[0][i], (double) in[1][i]);
-
-        listen (piece, n);
-        followGains (piece, nc, n);
-        if (piece.moving) turnDown<true> (piece, result, n);
-        else              turnDown<false> (piece, result, n);
-
-        float wet[2][kPiece];
-        for (int i = 0; i < n; ++i) { wet[0][i] = (float) first (result[i]); wet[1][i] = (float) second (result[i]); }
-
-        const bool mixing = bypassAmount.isSmoothing() || deltaAmount.isSmoothing() || bypassAmount.getCurrent() > 0.0f || deltaAmount.getCurrent() > 0.0f;
-        float shown[2][kPiece];
-        const float* display[2] = { wet[0], wet[1] };   // the display shows the denoised level, also while listening to Delta
-        if (! mixing)
-            for (int c = 0; c < nc; ++c) std::copy (wet[c], wet[c] + n, io[c] + start);
         else
         {
+            const Double2 z = pair (0.0);
+            Float4 vMax = four (0.0f), vSq = four (0.0f);
+            int i = 0;
+            for (; i + 4 <= n; i += 4)
+            {
+                const Float4 vl = load4 (in0 + i);
+                vMax = larger (vMax, magnitude (vl));
+                vSq += vl * vl;
+                Double2 l01, l23;
+                widen (vl, l01, l23);
+                piece.x[i]     = zipLow  (l01, z);
+                piece.x[i + 1] = zipHigh (l01, z);
+                piece.x[i + 2] = zipLow  (l23, z);
+                piece.x[i + 3] = zipHigh (l23, z);
+            }
+            pieceInPeak = largest (vMax);
+            pieceInSq = sum (vSq);
+            for (; i < n; ++i)
+            {
+                piece.x[i] = pair ((double) in0[i], 0.0);
+                pieceInPeak = juce::jmax (pieceInPeak, std::abs (in0[i]));
+                pieceInSq += in0[i] * in0[i];
+            }
+        }
+
+        listen (piece, nc, n);
+        followGains (piece, nc, n);
+
+        const bool mixing = bypassAmount.isSmoothing() || deltaAmount.isSmoothing() || bypassAmount.getCurrent() > 0.0f || deltaAmount.getCurrent() > 0.0f;
+        const double decay = n == tickLength ? eA48 : std::pow (eA, (double) n);
+        const double eScale = n == tickLength ? eScale48 : (1.0 - decay) / (double) (n * nc);
+
+        // Fast path: all 6 stages completely open and no bypass/delta mix -> io is already bit-exact output!
+        if (! piece.moving && ! mixing && piece.stageOpenMask == 0x3fu)
+        {
+            advanceOpenShelves (piece, n);
+            frameIn = juce::jmax (frameIn, pieceInPeak);
+            frameOut = juce::jmax (frameOut, pieceInPeak);
+            const double addE = (double) pieceInSq * eScale;
+            energyIn  = energyIn  * decay + addE;
+            energyOut = energyOut * decay + addE;
+            for (int c = 0; c < nc; ++c) frameDet = juce::jmax (frameDet, ch[(size_t) c].level[0]);
+            finishPiece (nc, n);
+            start += n;
+            continue;
+        }
+
+        if (piece.moving) turnDown<true>  (piece, result, nc, n);
+        else              turnDown<false> (piece, result, nc, n);
+
+        // Track input peak before overwriting io[]
+        frameIn = juce::jmax (frameIn, pieceInPeak);
+
+        float pieceOutSq = 0.0f;
+        if (! mixing)
+        {
+            float* out0 = io[0] + start;
+            float* out1 = nc > 1 ? io[1] + start : nullptr;
+            if (nc > 1)
+            {
+                Float4 vOutMax = four (0.0f), vOutSq = four (0.0f);
+                int i = 0;
+                for (; i + 4 <= n; i += 4)
+                {
+                    const Double2 r0 = result[i], r1 = result[i + 1], r2 = result[i + 2], r3 = result[i + 3];
+                    const Float4 w0 = narrow (zipLow  (r0, r1), zipLow  (r2, r3));
+                    const Float4 w1 = narrow (zipHigh (r0, r1), zipHigh (r2, r3));
+                    vOutMax = larger (vOutMax, larger (magnitude (w0), magnitude (w1)));
+                    vOutSq += w0 * w0 + w1 * w1;
+                    store4 (out0 + i, w0);
+                    store4 (out1 + i, w1);
+                }
+                float pk = largest (vOutMax);
+                pieceOutSq = sum (vOutSq);
+                for (; i < n; ++i)
+                {
+                    const float w0 = (float) first (result[i]), w1 = (float) second (result[i]);
+                    out0[i] = w0; out1[i] = w1;
+                    pk = juce::jmax (pk, juce::jmax (std::abs (w0), std::abs (w1)));
+                    pieceOutSq += w0 * w0 + w1 * w1;
+                }
+                frameOut = juce::jmax (frameOut, pk);
+            }
+            else
+            {
+                Float4 vOutMax = four (0.0f), vOutSq = four (0.0f);
+                int i = 0;
+                for (; i + 4 <= n; i += 4)
+                {
+                    const Float4 w0 = narrow (zipLow (result[i], result[i + 1]), zipLow (result[i + 2], result[i + 3]));
+                    vOutMax = larger (vOutMax, magnitude (w0));
+                    vOutSq += w0 * w0;
+                    store4 (out0 + i, w0);
+                }
+                float pk = largest (vOutMax);
+                pieceOutSq = sum (vOutSq);
+                for (; i < n; ++i)
+                {
+                    const float w0 = (float) first (result[i]);
+                    out0[i] = w0;
+                    pk = juce::jmax (pk, std::abs (w0));
+                    pieceOutSq += w0 * w0;
+                }
+                frameOut = juce::jmax (frameOut, pk);
+            }
+        }
+        else
+        {
+            float pk = 0.0f;
             for (int i = 0; i < n; ++i)
             {
                 const float bypass = bypassAmount.getNext(), delta = deltaAmount.getNext();
-                for (int c = 0; c < nc; ++c)
+                const float x0 = (float) first (piece.x[i]), w0 = (float) first (result[i]);
+                float out0 = delta > 0.0f ? w0 + delta * ((x0 - w0) - w0) : w0;
+                if (bypass >= 1.0f) out0 = x0;
+                else if (bypass > 0.0f) out0 += bypass * (x0 - out0);
+                io[0][start + i] = out0;
+                const float sh0 = bypass >= 1.0f ? x0 : w0;
+                pk = juce::jmax (pk, std::abs (sh0));
+                pieceOutSq += sh0 * sh0;
+
+                if (nc > 1)
                 {
-                    const float x = in[c][i], w = wet[c][i];
-                    float out = w;
-                    if (delta > 0.0f) out = w + delta * ((x - w) - w);
-                    if (bypass >= 1.0f) out = x;
-                    else if (bypass > 0.0f) out += bypass * (x - out);
-                    io[c][start + i] = out;
-                    shown[c][i] = bypass >= 1.0f ? x : w;
+                    const float x1 = (float) second (piece.x[i]), w1 = (float) second (result[i]);
+                    float out1 = delta > 0.0f ? w1 + delta * ((x1 - w1) - w1) : w1;
+                    if (bypass >= 1.0f) out1 = x1;
+                    else if (bypass > 0.0f) out1 += bypass * (x1 - out1);
+                    io[1][start + i] = out1;
+                    const float sh1 = bypass >= 1.0f ? x1 : w1;
+                    pk = juce::jmax (pk, std::abs (sh1));
+                    pieceOutSq += sh1 * sh1;
                 }
             }
-            display[0] = shown[0];
-            display[1] = shown[1];
+            frameOut = juce::jmax (frameOut, pk);
         }
-
-        for (int c = 0; c < nc; ++c)
-        {
-            frameIn = juce::jmax (frameIn, peakOf (in[c], n));
-            frameOut = juce::jmax (frameOut, peakOf (display[c], n));
-            frameDet = juce::jmax (frameDet, ch[(size_t) c].level[0]);
-        }
-        // running energy before and after (display only); both channels' steps in one
-        {
-            Double2 energy = pair (energyIn, energyOut);
-            const double k = energyCoeff, keep = 1.0 - k;
-            const Double2 a = pair (nc > 1 ? keep * keep : keep), l = pair (nc > 1 ? k * keep : k), r = pair (nc > 1 ? k : 0.0);
-            for (int i = 0; i < n; ++i)
-            {
-                const Double2 left = pair ((double) in[0][i], (double) display[0][i]), right = pair ((double) in[1][i], (double) (nc > 1 ? display[1][i] : 0.0f));
-                energy = energy * a + (l * left * left + r * right * right);
-            }
-            energyIn = first (energy);
-            energyOut = second (energy);
-        }
+        energyIn  = energyIn  * decay + (double) pieceInSq  * eScale;
+        energyOut = energyOut * decay + (double) pieceOutSq * eScale;
+        for (int c = 0; c < nc; ++c) frameDet = juce::jmax (frameDet, ch[(size_t) c].level[0]);
 
         finishPiece (nc, n);
         start += n;
     }
     // the filters' tails (an idle track feeds exact zeros)
+    blockerState = pair (flushDenormal (first (blockerState)), flushDenormal (second (blockerState)));
+    for (size_t k = 1; k < numStages; ++k)
+        for (size_t s = 0; s < 2; ++s)
+        {
+            detZ1[k][s] = pair (flushDenormal (first (detZ1[k][s])), flushDenormal (second (detZ1[k][s])));
+            detZ2[k][s] = pair (flushDenormal (first (detZ2[k][s])), flushDenormal (second (detZ2[k][s])));
+        }
     for (auto& s : lowState) s = pair (flushDenormal (first (s)), flushDenormal (second (s)));
 }
 
