@@ -361,7 +361,7 @@ struct Window
     {
         ed.setSize (StDnEditor::designWidth, StDnEditor::designHeight);
         ed.driveFramesManually();
-        image = juce::Image (juce::Image::RGB, 2 * ed.getWidth(), 2 * ed.getHeight(), true);
+        image = juce::Image (juce::Image::ARGB, 2 * ed.getWidth(), 2 * ed.getHeight(), true);
     }
     ~Window() { owned.reset(); }
 

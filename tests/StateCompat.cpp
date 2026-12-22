@@ -18,7 +18,7 @@ int runStateCompat (int& numChecks);
 namespace
 {
 // The references come from the released arm64 binary. An optimised arm64 Mac build runs the same arithmetic, so there
-// everything is compared exactly. Other CPUs round differently (libm, fused multiply-add).
+// everything but the sound is compared exactly. Other CPUs round differently (libm, fused multiply-add).
 #if JUCE_MAC && JUCE_ARM && ! JUCE_DEBUG
 constexpr bool sameArithmetic = true;
 #else
@@ -34,8 +34,9 @@ constexpr double kValueTolerance = sameArithmetic ? 6.0e-10 : 1.0e-6;
 constexpr double kReloadTolerance = sameArithmetic ? 2.0e-7 : 1.0e-6;
 // Plain values after another trip through the normalised float (24 bits), relative to the value (or to the range, around 0).
 constexpr double kPlainTolerance = 2.0e-6;
-// Sound on other CPUs only: RMS of the difference relative to the RMS of the reference, for each kept piece on its own (they
+// Sound: RMS of the difference relative to the RMS of the reference, for each kept piece on its own (they
 // are 60 dB apart). This engine built for arm64 without fused multiply-add (as on other CPUs) is -128 dB off at most.
+// The engine has become faster since the references were made and rounds differently, so this counts on every CPU.
 constexpr double kSoundToleranceDb = -90.0;
 constexpr double kQuietest = 1.0e-7;   // ... but nothing below -140 dBFS counts
 
@@ -807,7 +808,7 @@ bool sameProfile (const juce::String& a, const juce::String& b)
 /** The same samples come out as from the released binary: every block on the same CPU type, else the kept pieces closely. */
 void testSound (const Released& rel)
 {
-    std::cout << "  sound (" << (sameArithmetic ? "every sample identical" : "other arithmetic than the references: with a tolerance") << ")\n";
+    std::cout << "  sound (with a tolerance)\n";
     const auto samples = table ("renders.f32");
     size_t offset = 0;
     int identical = 0, pieces = 0;
@@ -860,12 +861,8 @@ void testSound (const Released& rel)
             pieces += (int) ref.hashes.size();
             const auto result = juce::String (same) + " of " + juce::String (ref.hashes.size()) + " stretches identical"
                                 + (first >= 0 ? ", first difference after " + juce::String (first * compat::blocksPerHash (spec) * spec.block / spec.rate, 2) + " s, kept samples at most " + juce::String (db, 1) + " dB off" : juce::String());
-            if (sameArithmetic) check (first < 0 && db < -998.0, what + " sounds as before: " + result);
-            else
-            {
-                if (! editorOpen) std::cout << "    " << what << ": " << result << "\n";
-                check (db < kSoundToleranceDb, what + " sounds as before: " + result);
-            }
+            if (! editorOpen) std::cout << "    " << what << ": " << result << "\n";
+            check (db < kSoundToleranceDb, what + " sounds as before: " + result);
         }
     }
     comparisons += pieces;
@@ -1102,10 +1099,7 @@ void testOldBinary (const Released& rel)
         const auto name = "setting " + juce::String (i);
         profiles.add (sameProfile (now.profile, Saved (old.save()).ui["noiseProfile"]), name);
         if (was.peak < 1.0e-4f) ++silent;
-        if (sameArithmetic)
-            for (size_t b = 0; b < now.sound.hashes.size(); ++b) sound.add (now.sound.hashes[b] == was.hashes[b], name + " stretch " + juce::String ((int) b));
-        else
-            for (size_t k = 0; k < now.sound.kept.size(); ++k) sound.isNear (now.sound.kept[k], was.kept[k], 1.0e-3 * juce::jmax (1.0f, was.peak), name);
+        for (size_t k = 0; k < now.sound.kept.size(); ++k) sound.isNear (now.sound.kept[k], was.kept[k], 1.0e-3 * juce::jmax (1.0f, was.peak), name);
     }
     check (silent == 0, "the random settings can be heard");
 }
