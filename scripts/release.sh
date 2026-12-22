@@ -34,7 +34,8 @@ AU="$ART/AU/$PRODUCT.component"
 
 echo "==> Checking architectures and the minimum macOS"
 while read -r bin; do
-    lipo "$bin" -verify_arch arm64 x86_64 || { echo "not universal: $bin" >&2; exit 1; }
+    archs=" $(lipo -archs "$bin") "
+    [[ "$archs" == *" arm64 "* && "$archs" == *" x86_64 "* ]] || { echo "not universal ($archs): $bin" >&2; exit 1; }
     needs="$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2 }' | sort -u)"
     [[ "$needs" == "$MIN_MACOS" ]] || { echo "needs macOS $needs, not $MIN_MACOS: $bin (delete build-release and try again)" >&2; exit 1; }
 done < <(find "$VST3" "$AU" -type f -exec sh -c 'file -b "$1" | grep -q Mach-O' _ {} \; -print)
