@@ -1,0 +1,53 @@
+# Builds, tests and packages the Linux VST3. Download: the run's "linux-vst3" artifact.
+# What it runs: st-shell/scripts/build-linux.sh (unit tests, editor snapshots, a DAW-style host test, pluginval).
+name: Linux
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  vst3:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04   # the oldest system the plug-in runs on
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: st-dn
+      - name: Find the matching st-shell branch
+        id: shell
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          apt-get update -q && apt-get install -yq --no-install-recommends git ca-certificates
+          if git ls-remote --exit-code --heads https://github.com/davidstokarski/st-shell.git "refs/heads/$BRANCH" > /dev/null; then
+            echo "ref=$BRANCH" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v7
+        with:
+          repository: davidstokarski/st-shell
+          ref: ${{ steps.shell.outputs.ref }}
+          path: st-shell
+      - name: Compiler and libraries
+        run: ./st-shell/scripts/build-linux.sh --install-packages
+      - name: Build, test and package
+        run: ./st-shell/scripts/build-linux.sh --plugin st-dn --tests StDnPluginTests
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-vst3
+          path: st-dn/dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-results
+          path: st-dn/dist/test-results
