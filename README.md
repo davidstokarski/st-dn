@@ -20,6 +20,11 @@ The builds are ad-hoc signed. If macOS blocks them, run
 On Windows (64-bit, VST3), extract the zip and run `Install.cmd`, or copy `ST DN.vst3` to
 `C:\Program Files\Common Files\VST3\`. The builds aren't code-signed yet: if Windows warns you, choose More info, then Run anyway.
 
+**Download (Linux, 64-bit):**
+[ST-DN-Linux.tar.gz](https://github.com/davidstokarski/st-dn/releases/latest/download/ST-DN-Linux.tar.gz).
+On Linux (64-bit Intel / AMD, VST3; Ubuntu 22.04, Debian 12, Fedora 36 or newer), extract the archive and run `./install.sh`,
+or copy `ST DN.vst3` to `~/.vst3/`.
+
 ## Quick start
 
 1. Put ST DN first on the track, on the clean DI, in front of any amp or distortion.
@@ -56,5 +61,5 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTDN_BUILD_TESTS=ON &&
 auval -v aufx Stdn StAu
 ```
 
-Uses `../st-shell` when it is checked out next to this repo, otherwise fetches it. Windows builds run on GitHub
-(`.github/workflows/windows.yml`). Release: `scripts/release.sh`.
+Uses `../st-shell` when it is checked out next to this repo, otherwise fetches it. Windows and Linux builds run on GitHub
+(`.github/workflows`). Release: `scripts/release.sh`.
