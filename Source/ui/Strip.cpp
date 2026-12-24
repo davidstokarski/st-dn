@@ -1,107 +1,71 @@
 #include "Strip.h"
+#include "Style.h"
 
 namespace stdn
 {
 
-namespace
-{
-    constexpr int nameWidth = 88;
-    int knobWidth (int h)    { return juce::jlimit (58, 72, juce::roundToInt ((float) h * 0.44f)); }
-    int historyWidth (int h) { return juce::jlimit (100, 220, juce::roundToInt ((float) h * 1.1f)); }
-}
+DnStrip::DnStrip (StDnProcessor& p) : CardView (p), proc (p), history (p.getDenoiser().history) {}
 
-DnStrip::DnStrip (StDnProcessor& p) : proc (p), reader (p.getDenoiser().history, 1024, 600.0f)
-{
-    for (auto [id, label] : { std::pair { &ids::threshold, "Thresh" }, { &ids::strength, "Strength" }, { &ids::release, "Release" } })
-    {
-        auto k = std::make_unique<st::Knob> (proc.param (*id), &proc.undoManager, label);
-        k->setSize (st::Knob::Size::small);
-        k->setColour (st::Theme::get().accent);
-        addAndMakeVisible (*k);
-        knobs.push_back (std::move (k));
-    }
-    startTimerHz (30);
-}
-
-int DnStrip::widthFor (int h) { return nameWidth + historyWidth (h) + 12 + 3 * knobWidth (h) + 14; }
-
-void DnStrip::resized()
-{
-    auto r = getLocalBounds();
-    nameArea = r.removeFromLeft (nameWidth);
-    powerArea = { nameArea.getX() + 4, nameArea.getY() + 4, 20, 20 };
-    historyArea = r.removeFromLeft (historyWidth (getHeight())).reduced (0, 6);
-    r.removeFromLeft (12);
-    const int kw = knobWidth (getHeight()), kh = juce::jmin (r.getHeight() - 8, kw + 18);
-    auto row = r.withSizeKeepingCentre (kw * (int) knobs.size(), kh).withX (r.getX());
-    for (auto& k : knobs) k->setBounds (row.removeFromLeft (kw));
-}
-
-void DnStrip::timerCallback()
-{
-    const auto peak = reader.peakOfNewest (reader.update());
-    const double before = scroll.getPosition();
-    const float threshold = proc.getThresholdDb();
-    if (std::abs (scroll.update (1.0 / 30.0, reader.end(), reader.getFrameRate()) - before) > 1.0e-3 || ! juce::exactlyEqual (threshold, shownThreshold))
-        repaint (historyArea.expanded (2));
-    shownThreshold = threshold;
-
-    const bool bypassed = proc.isBypassed();
-    reduction += 0.4f * ((bypassed ? 0.0f : peak.grDb) - reduction);
-    if (const int tenths = reduction < -0.05f ? juce::roundToInt (reduction * 10.0f) : 0; tenths != shownTenths || bypassed != shownBypassed)
-    {
-        shownTenths = tenths;
-        shownBypassed = bypassed;
-        repaint (nameArea);
-    }
-}
-
-void DnStrip::paint (juce::Graphics& g)
+void DnStrip::paintPicture (juce::Graphics& g, juce::Rectangle<float> r, Mode mode)
 {
     const auto& t = st::Theme::get();
-    g.setColour (t.bg1);
-    g.fillRect (getLocalBounds());
-    const auto name = nameArea.toFloat();
-    st::icons::draw (g, st::icons::Icon::power, powerArea.toFloat().reduced (3.0f), proc.isBypassed() ? t.warning : t.silkInkQuiet, 1.4f);
+    const bool small = mode == Mode::small, open = mode == Mode::open;
+    const auto noise = style::noiseColour();
+    const float line = juce::jmin (r.getBottom() - 8.0f, yOf (proc.getThresholdDb(), r));
 
-    auto text = name.withSizeKeepingCentre (name.getWidth() - 8.0f, 34.0f);
-    g.setFont (st::fonts::semibold (14.0f));
-    g.setColour (style::accentInk (0.2f));
-    g.drawText ("Denoise", text.removeFromTop (17.0f), juce::Justification::centred, false);
-    g.setFont (st::fonts::semibold (12.0f));
-    g.setColour (reduction < -0.05f ? style::noiseColour().interpolatedWith (juce::Colours::white, 0.2f) : t.textFaint);
-    g.drawText (st::params::formatDb (reduction < -0.05f ? reduction : 0.0f, 1, true, false), text, juce::Justification::centred, false);
+    // the level on its way in, cut in two by the threshold
+    const int n = juce::jlimit (30, 240, juce::roundToInt (r.getWidth() / 2.0f));
+    history.steps (n, level, change);
+    const auto curve = st::card::line (n - 1, [&] (float x)
+    {
+        const auto i = (size_t) juce::roundToInt (x * (float) (n - 1));
+        return juce::Point<float> (r.getX() + x * r.getWidth(), juce::jlimit (r.getY() + 26.0f, r.getBottom() + 3.0f, yOf (level[i] - change[i], r)));
+    });
+    auto part = [&] (juce::Rectangle<float> where, juce::Colour ink, float top, float bottom, bool above, float width)
+    {
+        const juce::Graphics::ScopedSaveState state (g);
+        if (! g.reduceClipRegion (where.getSmallestIntegerContainer())) return;
+        auto body = above ? st::card::filled (curve, line) : st::card::filled (curve, r.getBottom() + 4.0f);
+        g.setGradientFill (juce::ColourGradient (ink.withAlpha (top), 0.0f, where.getY(), ink.withAlpha (bottom), 0.0f, where.getBottom(), false));
+        g.fillPath (body);
+        g.setColour (above ? t.curve : ink);
+        g.strokePath (curve, juce::PathStrokeType (width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    };
+    part (r.withBottom (line), t.spectrum, 0.42f, 0.06f, true, small ? 1.8f : 1.5f);
+    part (r.withTop (line), noise, 0.6f, 0.08f, false, 1.8f);
 
-    // the window's display in small: three seconds
-    const auto h = historyArea.toFloat();
-    LevelRaster::Layout l;
-    l.area = h;
-    l.zeroY = h.getY() + 5.0f;
-    l.rangeDb = LevelView::rangeDb;
-    l.pxPerDb = (h.getHeight() - 5.0f) / l.rangeDb;
-    l.fadeFrom = h.getY() + h.getHeight() * 0.72f;
-    l.waterY = l.zeroY - l.pxPerDb * juce::jlimit (-l.rangeDb, 0.0f, proc.getThresholdDb());
-    l.leftFade = h.getWidth() * 0.12f;
-    l.rightFade = h.getWidth() * 0.06f;
-    l.unit = 0.7f;
-    l.outputThreads = 2;
-    l.waterThreads = 4;
-    l.noiseThreads = 2;
-    l.gridStepDb = 24.0f;
-    l.noise = style::noiseColour();
-    raster.set (reader, scroll.getPosition(), 3.0 * reader.getFrameRate() / (double) juce::jmax (1.0f, h.getWidth()), l);
-    raster.draw (g, *this);
-    st::paint::fadedLine (g, { h.getX(), l.waterY }, { h.getRight(), l.waterY }, style::accentInk (0.25f).withAlpha (0.75f), 1.1f, 0.12f);
+    st::paint::fadedLine (g, { r.getX(), line }, { r.getRight(), line }, t.accent.withAlpha (0.8f), 1.2f, 0.12f);
+    if (small) return;
+    st::card::pill (g, { r.getRight() - (open ? 52.0f : 26.0f), line }, t.accent, open, open, activeHandle() == 0);
+    if (const float floorDb = proc.getDenoiser().getNoiseFloorDb(); floorDb > -119.0f && floorDb < 0.0f && r.getWidth() > 190.0f)
+        st::card::text (g, "Noise " + st::card::signedText (floorDb, 0) + " dB", r.getRight() - (open ? 30.0f : 36.0f), r.getY() + 20.0f, 12.0f, noise.interpolatedWith (juce::Colours::white, 0.35f),
+                        juce::Justification::right);
 }
 
-void DnStrip::mouseDown (const juce::MouseEvent& e)
+st::CardView::Heading DnStrip::getHeading() const
 {
-    if (! powerArea.expanded (2).contains (e.getPosition())) return;
-    auto& p = proc.param (ids::bypass);
-    p.beginChangeGesture();
-    p.setValueNotifyingHost (p.getValue() > 0.5f ? 0.0f : 1.0f);
-    p.endChangeGesture();
-    repaint();
+    const bool listens = proc.param (ids::delta).getValue() > 0.5f;
+    return { listens ? "Noise Only" : "Clean", {}, st::Theme::get().accent, [this, listens]
+    {
+        // listen to what is taken away, or to the result
+        const_cast<DnStrip*> (this)->setValue (proc.param (ids::delta), listens ? 0.0f : 1.0f);
+        const_cast<DnStrip*> (this)->tick (0.0);
+    } };
+}
+
+std::vector<st::CardView::Handle> DnStrip::getHandles (juce::Rectangle<float> r) const
+{
+    Handle h;
+    h.area = juce::Rectangle<float> (42.0f, 22.0f).withCentre ({ r.getRight() - 52.0f, juce::jmin (r.getBottom() - 8.0f, yOf (proc.getThresholdDb(), r)) });
+    h.name = "Threshold";
+    h.y = &proc.param (ids::threshold);
+    h.yValue = [r] (float y) { return (r.getY() + 30.0f - y) / (r.getHeight() - 32.0f) * rangeDb; };
+    return { h };
+}
+
+std::vector<st::CardView::KnobSpec> DnStrip::getKnobs() const
+{
+    return { { &proc.param (ids::threshold), "Threshold", {}, false, [] (float v) { return st::card::signedText (v); } }, { &proc.param (ids::strength), "Strength" }, { &proc.param (ids::release), "Release" } };
 }
 
 } // namespace stdn

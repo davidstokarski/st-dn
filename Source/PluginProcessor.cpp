@@ -98,6 +98,11 @@ void StDnProcessor::setStateInformation (const void* data, int size)
 //==============================================================================
 juce::AudioProcessorEditor* StDnProcessor::createEditor() { return new StDnEditor (*this); }
 std::unique_ptr<juce::Component> StDnProcessor::createStripView() { return std::make_unique<DnStrip> (*this); }
-int StDnProcessor::getStripWidth (int height) const { return DnStrip::widthFor (height); }
+int StDnProcessor::getStripWidth (int height) const { return st::CardView::widthFor (height, 1.0f, 3); }
+
+st::InstanceRegistry::Card StDnProcessor::getCard() const
+{
+    return { "DN", "M1.5 4C5 5 6.5 7 7.5 9.5M1.5 9.5H16.5M7.5 13H9M11 13H12.5M14.5 13H16", "denoise noise gate" };
+}
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new StDnProcessor(); }

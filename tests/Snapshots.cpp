@@ -81,7 +81,7 @@ struct Snapshotter : juce::Timer
             if (job.strip)
             {
                 view = proc->createStripView();
-                view->setSize (proc->getStripWidth (110), 110);
+                view->setSize (680, 148);
             }
             else
             {

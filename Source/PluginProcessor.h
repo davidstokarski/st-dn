@@ -18,6 +18,7 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     std::unique_ptr<juce::Component> createStripView() override;
     int getStripWidth (int height) const override;
+    st::InstanceRegistry::Card getCard() const override;
 
     /** The learned noise profile is saved with the session, so a bounce starts with it. */
     void getStateInformation (juce::MemoryBlock&) override;

@@ -1,34 +1,28 @@
 #pragma once
-#include "Display.h"
+#include "../PluginProcessor.h"
 
 namespace stdn
 {
 
-/** ST DN's module in the multiview: a bypass switch, the level history with the threshold, the reduction and the three
-    knobs. Other ST plug-ins render it off screen and forward the mouse, so it is knobs and self-handled clicks only. */
-class DnStrip : public juce::Component, private juce::Timer
+/** ST DN's card in the multiview: the level of the last seconds. What stands above the threshold stays (warm white), what
+    lies below it is the noise that goes (purple). The threshold line is there to drag when the card is open. */
+class DnStrip : public st::CardView
 {
 public:
     explicit DnStrip (StDnProcessor&);
-    ~DnStrip() override { stopTimer(); }
-    static int widthFor (int height);
-
-    void paint (juce::Graphics&) override;
-    void resized() override;
-    void mouseDown (const juce::MouseEvent&) override;
 
 private:
     StDnProcessor& proc;
-    st::HistoryReader reader;
-    st::SmoothScroll scroll;
-    LevelRaster raster;
-    std::vector<std::unique_ptr<st::Knob>> knobs;
-    juce::Rectangle<int> nameArea, historyArea, powerArea;
-    float reduction = 0.0f, shownThreshold = 0.0f;   // shown...: what the last picture had
-    int shownTenths = 0;
-    bool shownBypassed = false;
+    st::card::History history;
+    mutable std::vector<float> level, change;
 
-    void timerCallback() override;
+    static constexpr float rangeDb = 86.0f;
+    static float yOf (float db, juce::Rectangle<float> r) { return r.getY() + 30.0f - db / rangeDb * (r.getHeight() - 32.0f); }
+    void paintPicture (juce::Graphics&, juce::Rectangle<float>, Mode) override;
+    bool advance (double dt) override { return history.update (dt); }
+    Heading getHeading() const override;
+    std::vector<Handle> getHandles (juce::Rectangle<float>) const override;
+    std::vector<KnobSpec> getKnobs() const override;
 };
 
 } // namespace stdn
