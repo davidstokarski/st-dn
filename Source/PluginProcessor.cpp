@@ -82,16 +82,15 @@ void StDnProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
 }
 
 //==============================================================================
-void StDnProcessor::getStateInformation (juce::MemoryBlock& dest)
+void StDnProcessor::addToSession (juce::ValueTree& window) const
 {
-    uiState.setProperty (kProfile, denoiser.getProfile(), nullptr);
-    ProcessorBase::getStateInformation (dest);
+    window.setProperty (kProfile, denoiser.getProfile(), nullptr);
 }
 
 void StDnProcessor::setStateInformation (const void* data, int size)
 {
     ProcessorBase::setStateInformation (data, size);
-    const auto profile = uiState.getProperty (kProfile).toString();
+    const auto profile = copyUiState().getProperty (kProfile).toString();     // (uiState itself follows later if this is the host's thread)
     if (profile.isNotEmpty()) denoiser.setProfile (profile);
 }
 

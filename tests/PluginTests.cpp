@@ -5,6 +5,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Signals.h"
+#include <thread>
 #include <st_shell/testing/st_gestures.h>
 #include <st_shell/testing/st_cards.h>
 #if ! JUCE_WINDOWS
@@ -264,6 +265,19 @@ static void testProfile()
     r->prepareToPlay (48000.0, 512);
     run (*r, silent);
     check (r->getDenoiser().getProfile() == saved, "survives a save without playback");
+
+    // hosts do both on threads of their own, too, and may bounce before the message thread has heard of it
+    juce::MemoryBlock away;
+    auto s = std::make_unique<StDnProcessor>();
+    juce::String atOnce;
+    std::thread ([&]
+    {
+        p->getStateInformation (away);
+        s->setStateInformation (away.getData(), (int) away.getSize());
+        atOnce = s->getDenoiser().getProfile();
+    }).join();
+    check (atOnce == saved, "saved and restored on a thread of the host's: there at once");
+    check (! s->uiState.hasProperty ("noiseProfile"), "which leaves the window's state to the message thread");
 }
 
 static void testStress()

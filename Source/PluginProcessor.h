@@ -21,7 +21,7 @@ public:
     st::InstanceRegistry::Card getCard() const override;
 
     /** The learned noise profile is saved with the session, so a bounce starts with it. */
-    void getStateInformation (juce::MemoryBlock&) override;
+    void addToSession (juce::ValueTree& window) const override;
     void setStateInformation (const void*, int) override;
 
     stdn::dsp::Denoiser& getDenoiser() noexcept { return denoiser; }
