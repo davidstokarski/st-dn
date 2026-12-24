@@ -6,6 +6,7 @@
 #include "PluginEditor.h"
 #include "Signals.h"
 #include <st_shell/testing/st_gestures.h>
+#include <st_shell/testing/st_cards.h>
 #if ! JUCE_WINDOWS
  #include <cstdlib>
 #endif
@@ -417,6 +418,7 @@ static void testEditor()
         Window w ({}, playing());
         const int tried = st::testing::checkGestures (w.ed, [] (bool ok, const juce::String& what) { check (ok, what); });
         check (tried == 3, "three knobs in the window, found " + juce::String (tried));
+        st::testing::checkCard (*w.p, [] (bool ok, const juce::String& what) { check (ok, what); });
 
         // the threshold line: Cmd- and Alt-click reset anywhere on it, a double-click types on the centre dial
         auto& view = w.ed.getLevelView();
