@@ -338,6 +338,14 @@ static void testStress()
         check (std::abs (text.convertFrom0to1 (text.getValueForText ("46")) + 46.0f) < 0.06f, "typing 46 means -46 dB");
     }
     {
+        auto p = make();
+        // also in the texts that only this plug-in reads
+        auto typed = [&] (const juce::String& id, const char* text) { auto& prm = p->param (id); return prm.convertFrom0to1 (prm.getValueForText (text)); };
+        check (std::abs (typed (ids::strength, "12,5 %") - 12.5f) < 0.06f
+               && std::abs (typed (ids::strength, "50%") - 50.0f) < 0.06f
+               && std::abs (typed (ids::threshold, "46,5") + 46.5f) < 0.06f, "typed values take a decimal comma");
+    }
+    {
         auto p = make ({}, 48000.0, 128, 2);
         const auto t0 = juce::Time::getMillisecondCounterHiRes();
         run (*p, di, 128);

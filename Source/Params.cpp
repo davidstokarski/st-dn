@@ -16,7 +16,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
         .withLabel ("dB");
     const auto percentText = juce::AudioParameterFloatAttributes()
         .withStringFromValueFunction ([] (float v, int) { return juce::String (juce::roundToInt (v)) + "%"; })
-        .withValueFromStringFunction ([] (const juce::String& s) { return s.retainCharacters (".0123456789").getFloatValue(); })
+        .withValueFromStringFunction ([] (const juce::String& s) { return plainNumbers (s).retainCharacters (".0123456789").getFloatValue(); })
         .withLabel ("%");
 
     juce::AudioProcessorValueTreeState::ParameterLayout layout;

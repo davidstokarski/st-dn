@@ -401,7 +401,12 @@ void testParameters (const Released& rel)
         defaults.isNear (q->getDefaultValue(), r.def, kValueTolerance, r.id);
         for (auto& [percent, t] : r.text)
             text.add (q->getText ((float) percent * 0.01f, 200) == t, r.id + " at " + juce::String (percent) + "%: " + q->getText ((float) percent * 0.01f, 200) + ", was " + t);
-        for (auto& [t, value] : r.typed) typed.isNear (q->getValueForText (t), value, kValueTolerance, r.id + " \"" + t + "\"");
+        for (auto& [t, value] : r.typed)
+        {
+            // the one difference that is meant: the released plug-in dropped a decimal comma ("12,5" was 125)
+            const bool comma = t == "12,5";
+            typed.isNear (q->getValueForText (t), comma ? (double) q->getValueForText ("12.5") : value, kValueTolerance, r.id + " \"" + t + "\"");
+        }
         if (r.steps > 0)
         {
             juce::StringArray c;
