@@ -53,8 +53,10 @@ $PRODUCT $VERSION — macOS (Apple Silicon + Intel)
 
 1. Copy "$PRODUCT.vst3" to      ~/Library/Audio/Plug-Ins/VST3/
 2. Copy "$PRODUCT.component" to ~/Library/Audio/Plug-Ins/Components/
+   The same folders in /Library (for every user of the Mac) work too.
 3. These builds are ad-hoc signed (not notarised). If macOS blocks them, run once in Terminal:
-     xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/"$PRODUCT.vst3" ~/Library/Audio/Plug-Ins/Components/"$PRODUCT.component"
+     sudo find /Library/Audio/Plug-Ins ~/Library/Audio/Plug-Ins -name "$PRODUCT.*" -exec xattr -dr com.apple.quarantine {} +
+   It finds the plug-in in either Library and asks for your Mac password (nothing shows while you type).
 4. Restart your DAW (Logic: it rescans Audio Units on launch).
 TXT
 
