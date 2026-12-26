@@ -60,6 +60,10 @@ $PRODUCT $VERSION — macOS (Apple Silicon + Intel)
 4. Restart your DAW (Logic: it rescans Audio Units on launch).
 TXT
 
+# LICENSE.txt and THIRD-PARTY-LICENSES.txt, from the st-shell that was built
+SHELL_DIR="$(sed -n 's/^STShell_SOURCE_DIR:STATIC=//p' "$BUILD/CMakeCache.txt")"
+"$SHELL_DIR/scripts/add-licenses.sh" "$STAGE" "$PRODUCT $VERSION" "$ROOT"
+
 echo "==> Zipping"
 VERSIONED="$DIST/$SLUG-$VERSION-macOS.zip"
 STABLE="$DIST/$SLUG-macOS.zip"
