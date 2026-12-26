@@ -5,9 +5,11 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Signals.h"
+#include "PlainLevelRaster.h"
 #include <thread>
 #include <st_shell/testing/st_gestures.h>
 #include <st_shell/testing/st_cards.h>
+#include <st_shell/testing/st_load.h>
 #if ! JUCE_WINDOWS
  #include <cstdlib>
 #endif
@@ -378,6 +380,7 @@ struct Window
     juce::Image image;
     const Buffer sound;
     int pos = 0;
+    bool silent = false;
 
     Window (const Values& values, Buffer s)
         : p (make (values, 48000.0, 400, 2)), owned (p->createEditor()), ed (dynamic_cast<StDnEditor&> (*owned)), sound (std::move (s))
@@ -394,7 +397,7 @@ struct Window
         for (int half = 0; half < 2; ++half)
         {
             Buffer b (2, 400);
-            for (int c = 0; c < 2; ++c) for (int i = 0; i < 400; ++i) b.setSample (c, i, sound.getSample (c, (pos + i) % sound.getNumSamples()));
+            for (int c = 0; c < 2; ++c) for (int i = 0; i < 400; ++i) b.setSample (c, i, silent ? 0.0f : sound.getSample (c, (pos + i) % sound.getNumSamples()));
             pos = (pos + 400) % sound.getNumSamples();
             p->processBlock (b, midi);
         }
@@ -523,6 +526,222 @@ static void testEditor()
     }
 }
 
+/** The level picture only computes what it has to: it must look like the plain version, which computes every pixel. */
+static void testPicture()
+{
+    std::cout << "The level picture against the plain one\n";
+    struct Canvas : juce::Component
+    {
+        std::function<void (juce::Graphics&, const juce::Component&)> draw;
+        void paint (juce::Graphics& g) override { draw (g, *this); }
+    };
+    constexpr int w = 768, h = 387;
+    juce::Component window;
+    Canvas canvas;
+    window.setSize (w + 3, h + 40);
+    window.addAndMakeVisible (canvas);
+    canvas.setBounds (0, 37, w, h);
+
+    // levels of every kind: notes over noise, steep peaks, nothing but noise, anything at all, a pause that has just begun
+    auto history = std::make_unique<st::LevelHistory>();
+    st::HistoryReader reader (*history, 4096, 600.0f);
+    juce::Random rng (7);
+    auto push = [&] (int kind, int count)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            const float note = -8.0f - 0.16f * (float) (i % 310), noise = -58.0f + 1.5f * rng.nextFloat();
+            float in = -120.0f, out = -120.0f, gr = 0.0f;
+            if (kind == 0) { in = juce::jmax (note, noise); gr = in > -50.0f ? 0.0f : -40.0f * juce::jmin (1.0f, (float) (i % 310 - 262) / 20.0f); }
+            else if (kind == 1) { in = i % 31 < 2 ? -3.0f - 20.0f * rng.nextFloat() : -90.0f; gr = in < -50.0f ? -30.0f : 0.0f; }
+            else if (kind == 2) { in = noise; gr = -45.0f; }
+            else if (kind == 3) { in = -100.0f * rng.nextFloat(); gr = -60.0f * rng.nextFloat(); }
+            out = juce::jmax (-120.0f, in + gr);
+            history->push ({ in, out, gr, in });
+        }
+        reader.update();
+    };
+
+    stdn::LevelRaster raster;            // the same two all the way: they must not be confused by what they drew before
+    plain::PlainLevelRaster reference;
+    double position = 0.0, fpp = 1.0;
+    LevelRaster::Layout l;
+    l.area = { 0.0f, 0.0f, 758.8f, 386.7f };
+    l.zeroY = 23.9f;
+    l.pxPerDb = 3.78f;
+    l.fadeFrom = 285.0f;
+    l.leftFade = 68.0f;
+    l.rightFade = 30.0f;
+    l.unit = style::u (1.0f);
+    l.noise = style::noiseColour();
+
+    int worst = 0, pictures = 0;
+    juce::int64 off = 0;
+    auto compare = [&] (float scale)
+    {
+        auto picture = [&] (bool plainly)
+        {
+            canvas.draw = [&, plainly] (juce::Graphics& g, const juce::Component& c)
+            {
+                if (plainly) { reference.set (reader, position, fpp, l); reference.draw (g, c); }
+                else { raster.set (reader, position, position, fpp, l); raster.draw (g, c); }
+            };
+            juce::Image image (juce::Image::ARGB, juce::roundToInt (scale * (float) w), juce::roundToInt (scale * (float) (h + 37)), true);
+            juce::Graphics g (image);
+            g.fillAll (st::Theme::get().bg1);
+            g.addTransform (juce::AffineTransform::translation (0.0f, 37.0f).scaled (scale));
+            canvas.paint (g);
+            return image;
+        };
+        const auto a = picture (false), b = picture (true);
+        const juce::Image::BitmapData x (a, juce::Image::BitmapData::readOnly), y (b, juce::Image::BitmapData::readOnly);
+        int most = 0;
+        for (int row = 0; row < x.height; ++row)
+            for (int i = 0; i < 4 * x.width; ++i)
+            {
+                const int diff = std::abs ((int) x.getLinePointer (row)[i] - (int) y.getLinePointer (row)[i]);
+                most = juce::jmax (most, diff);
+                if (diff > 2) ++off;
+            }
+        worst = juce::jmax (worst, most);
+        ++pictures;
+        return most;
+    };
+
+    for (int kind : { 4, 0, 1, 2, 3, 4, 0 })
+        for (int stretch = 0; stretch < 4; ++stretch)
+        {
+            push (kind, stretch == 0 ? 90 : stretch == 1 ? 700 : 1700);
+            for (float threshold : { -50.0f, -90.0f, -70.0f, -38.0f, -20.0f, 0.0f })
+            {
+                l.waterY = l.zeroY - threshold * l.pxPerDb;
+                const double seconds = (double) (2 << rng.nextInt (4));
+                fpp = seconds * 250.0 / (double) l.area.getWidth();
+                position = (double) reader.end() - 3.0 - 5.0 * rng.nextDouble();
+                const float scale = std::array { 1.0f, 1.2f, 1.5f, 2.0f }[(size_t) rng.nextInt (4)];
+                const int most = compare (scale);
+                check (most <= 6, "the picture is the plain one: kind " + juce::String (kind) + ", threshold " + f1 (threshold) + ", " + f1 ((float) seconds) + " s, scale " + f1 (scale)
+                                      + ": off by " + juce::String (most));
+            }
+        }
+    std::cout << "  " << pictures << " pictures, at most " << worst << " of 255 off, " << off << " values by more than 2\n";
+}
+
+/** The window keeps pictures of what stands still. Whatever changes, it must look as if everything were drawn anew. */
+static void testStoredPictures()
+{
+    std::cout << "Stored pictures of the window\n";
+    Window w ({}, playing());
+    auto& ed = w.ed;
+    auto& view = ed.getLevelView();
+    auto picture = [&ed] (float scale)
+    {
+        juce::Image image (juce::Image::ARGB, juce::roundToInt (scale * (float) ed.getWidth()), juce::roundToInt (scale * (float) ed.getHeight()), true);
+        juce::Graphics g (image);
+        g.addTransform (juce::AffineTransform::scale (scale));
+        ed.paintEntireComponent (g, true);
+        return image;
+    };
+    auto same = [&] (const juce::String& after)
+    {
+        // as in a window: a picture every other frame while things move, then it stands still
+        for (int i = 0; i < 60; ++i)
+        {
+            w.audio();
+            ed.stepFrame (1.0 / 60.0);
+            if (i % 2 == 0 || i > 56) picture (2.0f);
+        }
+        st::pumpMessages (0.03);           // (the header learns of a new preset by a message)
+        picture (2.0f);
+        picture (2.0f);
+        const auto kept = picture (2.0f);
+        picture (1.7f);                    // another pixel scale: everything that was kept is dropped
+        const auto anew = picture (2.0f);
+        const juce::Image::BitmapData a (kept, juce::Image::BitmapData::readOnly), b (anew, juce::Image::BitmapData::readOnly);
+        int most = 0, count = 0;
+        juce::Point<int> where;
+        for (int y = 0; y < a.height; ++y)
+            for (int x = 0; x < a.width; ++x)
+                for (int c = 0; c < 4; ++c)
+                {
+                    const int diff = std::abs ((int) a.getPixelPointer (x, y)[c] - (int) b.getPixelPointer (x, y)[c]);
+                    if (diff > 4) ++count;
+                    if (diff > most) { most = diff; where = { x / 2, y / 2 }; }
+                }
+        check (count == 0, "kept pictures are up to date after: " + after + " (" + juce::String (count) + " values differ, at most by " + juce::String (most) + " at " + where.toString() + ")");
+    };
+    auto point = [] (juce::Component& c, juce::Point<float> at)
+    {
+        const auto e = st::testing::mouseEvent (c, at).withNewPosition (at);
+        c.mouseEnter (e);
+        c.mouseMove (e);
+    };
+
+    w.play (4.5);                                                    same ("opening");
+    setParam (*w.p, ids::threshold, -31.0f);                         same ("a threshold");
+    setParam (*w.p, ids::threshold, 0.0f);                           same ("a threshold at the top, its value below the line");
+    setParam (*w.p, ids::threshold, -57.0f);                         same ("a threshold in the noise, over the floor's label");
+    point (view, view.handleBounds().getCentre());                   same ("pointing at the threshold");
+    const auto start = view.handleBounds().getCentre();
+    view.mouseDown (st::testing::mouseEvent (view, start));
+    view.mouseDrag (st::testing::mouseEvent (view, start.translated (0.0f, -40.0f)));
+                                                                     same ("dragging the threshold");
+    view.mouseUp (st::testing::mouseEvent (view, start.translated (0.0f, -40.0f)));
+    point (view, { 100.0f, 20.0f });                                 same ("letting go of it");
+    point (ed.getDial(), ed.getDial().getDialBounds().getCentre());  same ("pointing at the dial");
+    ed.getDial().showTextEntry();                                    same ("typing a value on the dial");
+    if (auto* field = st::testing::openField (ed.getDial()))
+    {
+        field->setText ("-42.5", false);
+        if (field->onReturnKey) field->onReturnKey();
+    }
+                                                                     same ("the value typed");
+    ed.getDial().mouseExit (st::testing::mouseEvent (ed.getDial(), {}));
+    setParam (*w.p, ids::strength, 40.0f);                           same ("the strength");
+    setParam (*w.p, ids::release, 300.0f);                           same ("the release");
+    view.setSeconds (8.0f);                                          same ("the time on show");
+    w.p->presets.loadPreset (2);                                     same ("a preset");
+    setParam (*w.p, ids::bypass, 1.0f);                              same ("bypass");
+    setParam (*w.p, ids::bypass, 0.0f);                              same ("no bypass");
+    ed.setSize (StDnEditor::designWidth * 3 / 4, StDnEditor::designHeight * 3 / 4);
+                                                                     same ("a smaller window");
+    setParam (*w.p, ids::threshold, -20.0f);                         same ("a threshold in the smaller window");
+    ed.setSize (StDnEditor::designWidth * 13 / 10, StDnEditor::designHeight * 13 / 10);
+                                                                     same ("a larger window");
+    w.silent = true;                                                 same ("the music stopping");
+    w.play (7.0);                                                    same ("silence");
+    w.silent = false;                                                same ("music again");
+}
+
+/** In silence nothing in the window may ask to be drawn once the history has run out. */
+static void testRest()
+{
+    std::cout << "The window at rest\n";
+    struct Count : juce::CachedComponentImage
+    {
+        int& paints;
+        explicit Count (int& n) : paints (n) {}
+        void paint (juce::Graphics&) override {}
+        bool invalidateAll() override { ++paints; return true; }
+        bool invalidate (const juce::Rectangle<int>&) override { ++paints; return true; }
+        void releaseResources() override {}
+    };
+    int repaints = 0;
+    Window w ({}, playing());
+    w.ed.setVisible (true);
+    w.ed.setCachedComponentImage (new Count (repaints));   // told of every repaint of anything in it
+    w.play (1.0);
+    check (repaints > 50, "it moves while it plays: " + juce::String (repaints) + " repaints in a second");
+    w.silent = true;
+    w.play (12.0);
+    repaints = 0;
+    w.play (3.0);
+    check (repaints == 0, "it rests in silence: " + juce::String (repaints) + " repaints in three seconds");
+    w.silent = false;
+    w.play (0.5);
+    check (repaints > 20, "it wakes up with the music: " + juce::String (repaints) + " repaints in half a second");
+}
+
 /** What one frame of the whole window costs at 2x while audio runs (the worst case: a host repaints only what changed). */
 static void testFrameTime()
 {
@@ -597,13 +816,31 @@ int runStateCompat (int& numChecks);         // StateCompat.cpp
 int main (int argc, char** argv)
 {
     juce::StringArray args (argv + 1, argc - 1);
+    if (args.contains ("--load"))
+    {
+        // processor time while it plays, as a DAW's meter shows it (options: st_load.h)
+        juce::ScopedJuceInitialiser_GUI gui;
+        StDnProcessor p;
+        return st::runLoadTool (p, args, {
+            { "busy", [&p] { p.presets.loadPreset (2); p.uiState.setProperty ("displaySeconds", 16.0, nullptr); } },
+            { "multiview", [&p]
+              {
+                  p.presets.loadPreset (0);
+                  p.uiState.setProperty ("displaySeconds", 4.0, nullptr);
+                  juce::Timer::callAfterDelay (300, [&p] { if (auto* ed = dynamic_cast<StDnEditor*> (p.getActiveEditor())) ed->openMultiView(); });
+              } } });
+    }
     if (args.contains ("--snapshot")) return runSnapshots (argc, argv);
     juce::ScopedJuceInitialiser_GUI gui;
     int compatChecks = 0;
     if (args.contains ("--state-compat")) return runStateCompat (compatChecks) == 0 ? 0 : 1;
     if (args.contains ("--render")) return render (args);
     if (args.contains ("--demo")) return demo (juce::File::getCurrentWorkingDirectory().getChildFile (args[args.indexOf ("--demo") + 1]));
+    if (args.contains ("--picture")) { testPicture(); testStoredPictures(); testRest(); return failures == 0 ? 0 : 1; }
     testEditor();
+    testPicture();
+    testStoredPictures();
+    testRest();
     testFrameTime();
     if (args.contains ("--editor")) return failures == 0 ? 0 : 1;
     testTransparency();

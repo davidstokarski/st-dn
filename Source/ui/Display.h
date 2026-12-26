@@ -76,6 +76,10 @@ private:
     st::HistoryReader reader;
     st::SmoothScroll scroll;
     LevelRaster raster;
+    juce::int64 lastShown = -1;         // the newest frame of the history that can be seen: without any on screen nothing moves
+    st::Animated flow;                  // the waves of the water travel with the history, and come to rest in silence
+    double flowed = 0.0;
+    bool started = false;
     st::Animated threshold;             // glides when a preset or automation moves it
     st::Animated lit, valueBelow, noiseAbove, noiseShown;
     float seconds = 4.0f, floorDb = -120.0f;
@@ -86,6 +90,9 @@ private:
     juce::Path valueGlyphs, valueEdge;
     juce::Image floorDots;              // the noise floor's line, for one pixel scale
     float floorDotsScale = 0.0f;
+    st::StillPicture<float> stillScale;                         // what stands still under and over the moving history, with all it depends on
+    st::StillPicture<std::array<float, 3>> stillFloor;
+    st::StillPicture<std::array<float, 4>> stillThreshold;
 
     float dbToY (float db) const;
     bool hits (juce::Point<float>) const;
@@ -93,6 +100,7 @@ private:
     void repaintPlot();
     juce::ColourGradient acrossPlot (juce::Colour) const;
     bool noiseLabelCrossed() const;
+    void paintScale (juce::Graphics&) const;
     void paintNoiseFloor (juce::Graphics&);
     void paintThreshold (juce::Graphics&);
 };
@@ -112,9 +120,16 @@ private:
     StDnProcessor& proc;
     Column in, out;
     std::array<int, 8> shown {};        // what the picture depends on, so meters that stand still cost nothing
+    st::StillPicture<std::array<int, 2>> stillSlots;
+    st::StillPicture<std::array<float, 4>> stillHolds;
     static void advance (Column&, st::MeterSource&, double dt);
     std::array<int, 8> visible() const;
     juce::Rectangle<float> barArea() const;
+    /** Calls back for each bar: the column, which of its channels, and the slot the bar moves in. */
+    template <typename Fn> void forEachBar (Fn&&) const;
+    void paintSlots (juce::Graphics&) const;
+    void paintBars (juce::Graphics&) const;
+    void paintHolds (juce::Graphics&) const;
 };
 
 //==============================================================================
@@ -130,6 +145,8 @@ private:
     const LiveReadout& live;
     LiveReadout::Text shown;
     float light = 0.0f;
+    st::StillPicture<std::pair<float, LiveReadout::Text>> still;
+    void paintAll (juce::Graphics&) const;
 };
 
 //==============================================================================
@@ -152,6 +169,8 @@ private:
     StDnProcessor& proc;
     const LiveReadout& live;
     std::array<float, numPoints> shown {};
+    st::StillPicture<std::array<float, numPoints>> still;
+    void paintAll (juce::Graphics&) const;
 };
 
 } // namespace stdn

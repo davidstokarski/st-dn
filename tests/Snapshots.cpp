@@ -50,6 +50,7 @@ struct Job
     std::function<void (StDnProcessor&)> setup;
     std::function<void (StDnEditor&)> afterOpen;
     bool strip = false, silent = false, pausedHost = false;
+    int waitMs = 0;   // after afterOpen, for what opens on a timer of its own
 };
 
 struct Snapshotter : juce::Timer
@@ -60,6 +61,7 @@ struct Snapshotter : juce::Timer
     std::vector<Job> jobs;
     size_t index = 0;
     int ticks = 0;
+    juce::uint32 heldUntil = 0;
     std::unique_ptr<juce::Component> view;
 
     void timerCallback() override
@@ -87,11 +89,18 @@ struct Snapshotter : juce::Timer
             {
                 view.reset (proc->createEditor());
                 view->setSize (juce::roundToInt (StDnEditor::designWidth * job.scale), juce::roundToInt (StDnEditor::designHeight * job.scale));
+                dynamic_cast<StDnEditor*> (view.get())->driveFramesManually();   // the same picture in every run
             }
             ticks = 0;
         }
+        if (juce::Time::getMillisecondCounter() < heldUntil) return;
         if (! jobs[index].pausedHost) feed (*proc, 800);
-        if (++ticks == liveTicks - 25 && jobs[index].afterOpen) jobs[index].afterOpen (*dynamic_cast<StDnEditor*> (view.get()));
+        if (auto* ed = dynamic_cast<StDnEditor*> (view.get())) ed->stepFrame (800.0 / 48000.0);
+        if (++ticks == liveTicks - 25 && jobs[index].afterOpen)
+        {
+            jobs[index].afterOpen (*dynamic_cast<StDnEditor*> (view.get()));
+            heldUntil = juce::Time::getMillisecondCounter() + (juce::uint32) jobs[index].waitMs;
+        }
         if (ticks < liveTicks) return;
         const auto file = dir.getChildFile (jobs[index].name + ".png");
         file.deleteFile();
@@ -163,13 +172,21 @@ struct SnapshotApp : juce::JUCEApplicationBase
                     view.mouseDown (st::testing::mouseEvent (view, at));
                     view.mouseDrag (st::testing::mouseEvent (view, at.translated (0.0f, 12.0f)));
                     view.mouseUp (st::testing::mouseEvent (view, at.translated (0.0f, 12.0f)));
-                    juce::Timer::callAfterDelay (150, [safe = juce::Component::SafePointer<st::HeaderBar> (findHeader (ed))] { if (safe != nullptr) safe->showUndoHistory(); });
-                } },
+                    juce::Timer::callAfterDelay (150, [safe = juce::Component::SafePointer<st::HeaderBar> (findHeader (ed))]
+                    {
+                        if (safe == nullptr) return;
+                        safe->showUndoHistory();
+                        for (auto* c : safe->getParentComponent()->getChildren())
+                            if (auto* list = dynamic_cast<st::UndoHistoryList*> (c)) list->setKeepOpen (true);
+                    });
+                }, .waitMs = 600 },
             { .name = "27_save_prompt", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed)
                 { if (auto* h = findHeader (ed)) st::TextPrompt::show (*h->getParentComponent(), "Save preset", "My guitar", "Save", {}); } },
             { .name = "22_smallest", .stopAt = 5.35, .scale = 0.6f },
             { .name = "23_largest", .stopAt = 5.35, .scale = 2.0f },
             { .name = "24_strength_half", .stopAt = 5.35, .setup = set (ids::strength, 40.0f) },
+            { .name = "28_three_quarters", .stopAt = 5.35, .scale = 0.75f },
+            { .name = "29_extreme", .stopAt = 5.6, .setup = [] (StDnProcessor& p) { p.presets.loadPreset (2); p.uiState.setProperty ("displaySeconds", 8.0, nullptr); } },
         };
         // --only <text>: just the pictures with that in their name
         if (snapshotOnly.isNotEmpty())

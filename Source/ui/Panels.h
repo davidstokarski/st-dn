@@ -46,9 +46,13 @@ private:
     float lit = 0.0f;                // ticks lit, with a fraction for the one that is fading in
     juce::Image base;                // shadow, disc, unlit ticks and face for one pixel scale
     float baseScale = 0.0f;
+    st::StillPicture<std::array<float, 3>> stillDial;
+    st::StillPicture<std::pair<float, LiveReadout::Text>> stillLive;
 
     juce::Point<float> middle() const { return { middleX, middleY }; }
     void renderBase (float scale);
+    void paintStill (juce::Graphics&);
+    void paintLive (juce::Graphics&) const;
     void addTick (juce::Path&, int index) const;
     juce::Rectangle<int> tickArea (int first, int last) const;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ThresholdDial)

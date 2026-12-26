@@ -118,6 +118,15 @@ void ThresholdDial::renderBase (float scale)
 
 void ThresholdDial::paint (juce::Graphics& g)
 {
+    // (the parameter's own value too: its text may change while the arc stands at an end)
+    stillDial.draw (g, *this, getLocalBounds(), { getNormalised(), getParameter().getValue(), (isShowingValue() ? 1.0f : 0.0f) + (getNumChildComponents() == 0 ? 2.0f : 0.0f) },
+                    [this] (juce::Graphics& to) { paintStill (to); });
+    stillLive.draw (g, *this, getLocalBounds(), { lit, shown }, [this] (juce::Graphics& to) { paintLive (to); });
+}
+
+/** The dial with its value. */
+void ThresholdDial::paintStill (juce::Graphics& g)
+{
     const auto& t = st::Theme::get();
     const float scale = juce::jmax (1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
     if (base.isNull() || std::abs (scale - baseScale) > 0.01f) renderBase (scale);
@@ -125,24 +134,6 @@ void ThresholdDial::paint (juce::Graphics& g)
     g.drawImage (base, getLocalBounds().toFloat());
 
     const auto c = middle();
-    const auto purple = style::noiseColour();
-    if (lit > 0.0f)
-    {
-        const juce::PathStrokeType stroke (u (2.0f), juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
-        const int whole = (int) lit;
-        juce::Path on;
-        for (int i = 0; i < whole; ++i) addTick (on, i);
-        g.setColour (purple);
-        g.strokePath (on, stroke);
-        if (whole < numTicks)
-        {
-            juce::Path next;
-            addTick (next, whole);
-            g.setColour (purple.withAlpha (lit - (float) whole));
-            g.strokePath (next, stroke);
-        }
-    }
-
     if (isShowingValue())
     {
         g.setColour (juce::Colours::white.withAlpha (0.03f));
@@ -163,11 +154,34 @@ void ThresholdDial::paint (juce::Graphics& g)
     }
     g.setColour (t.textDim);
     style::textOn (g, "Threshold", st::fonts::medium (type (12.5f)), c.x, c.y + u (26.0f));
+}
+
+/** The ticks lit by the reduction, and the words. */
+void ThresholdDial::paintLive (juce::Graphics& g) const
+{
+    const auto c = middle();
+    const auto purple = style::noiseColour();
+    if (lit > 0.0f)
+    {
+        const juce::PathStrokeType stroke (u (2.0f), juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+        const int whole = (int) lit;
+        juce::Path on;
+        for (int i = 0; i < whole; ++i) addTick (on, i);
+        g.setColour (purple);
+        g.strokePath (on, stroke);
+        if (whole < numTicks)
+        {
+            juce::Path next;
+            addTick (next, whole);
+            g.setColour (purple.withAlpha (lit - (float) whole));
+            g.strokePath (next, stroke);
+        }
+    }
 
     const auto font = st::fonts::semibold (type (12.0f));
     if (const float a = shown.wordAlpha(); a > 0.0f)
     {
-        g.setColour (t.accent.withAlpha (a));
+        g.setColour (st::Theme::get().accent.withAlpha (a));
         style::textOn (g, "Playing", font, c.x, c.y + u (70.0f));
     }
     if (const float a = shown.numberAlpha(); a > 0.0f)

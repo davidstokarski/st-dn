@@ -96,9 +96,19 @@ void LevelView::repaintPlot() { repaint (getLocalBounds().withWidth ((int) std::
 
 void LevelView::tick (double dt)
 {
-    reader.update();
-    const double before = scroll.getPosition();
-    bool dirty = std::abs (scroll.update (dt, reader.end(), reader.getFrameRate()) - before) > 1.0e-3;
+    const int arrived = juce::jmin (reader.update(), reader.size());
+    for (int ago = 0; ago < arrived; ++ago)
+        if (LevelRaster::shows (reader.get (ago), rangeDb)) { lastShown = (juce::int64) reader.end() - 1 - ago; break; }
+    const double before = scroll.getPosition(), position = scroll.update (dt, reader.end(), reader.getFrameRate());
+
+    // an empty history looks the same wherever it is: in silence the water calms down and the display rests
+    const bool scrolls = lastShown >= 0 && (double) lastShown > position - ((double) seconds + 0.2) * reader.getFrameRate();
+    flow.setTarget (scrolls ? 1.0f : 0.0f);
+    if (! started) { flow.snap (flow.target); flowed = before; started = true; }
+    flow.tick (dt, scrolls ? 8.0f : 3.0f);
+    if (! scrolls && flow.current < 0.01f) flow.snap (0.0f);
+    flowed += (position - before) * (double) flow.current;
+    bool dirty = std::abs (position - before) > 1.0e-3 && flow.current > 0.0f;
     threshold.setTarget (proc.getThresholdDb());
     if (dragging) threshold.snap (proc.getThresholdDb());
     dirty |= ! juce::approximatelyEqual (threshold.current, threshold.target);
@@ -154,19 +164,28 @@ void LevelView::paint (juce::Graphics& g)
     l.rightFade = rightFade * liveX;
     l.unit = u (1.0f);
     l.noise = style::noiseColour();
-    raster.set (reader, scroll.getPosition(), juce::jmax (0.05, (double) seconds * reader.getFrameRate() / (double) liveX), l);
+    raster.set (reader, scroll.getPosition(), flowed, juce::jmax (0.05, (double) seconds * reader.getFrameRate() / (double) liveX), l);
     raster.draw (g, *this);
 
-    // the dB scale beside the live edge
-    if (g.getClipBounds().getRight() > (int) liveX + 4)
+    // what stands still: the dB scale beside the live edge, the noise floor and the threshold
+    const auto all = getLocalBounds();
+    auto still = [&] (auto& picture, juce::Rectangle<int> area, auto state, auto&& paint)
     {
-        const auto font = st::fonts::medium (type (12.0f));
-        g.setColour (st::Theme::get().textFaint);
-        for (float db = -12.0f; db > -rangeDb; db -= 12.0f)
-            style::textOn (g, juce::String ((int) db), font, scaleRight, dbToY (db) + u (4.0f), juce::Justification::right);
-    }
-    paintNoiseFloor (g);
-    paintThreshold (g);
+        if (g.clipRegionIntersects (area)) picture.draw (g, *this, area, state, paint);
+    };
+    auto around = [&all] (float y, float reach) { return juce::Rectangle<float> (0.0f, y - reach, (float) all.getWidth(), 2.0f * reach).getSmallestIntegerContainer(); };
+    still (stillScale, all.withLeft ((int) liveX), scaleRight, [this] (juce::Graphics& to) { paintScale (to); });
+    still (stillFloor, around (dbToY (floorDb), 26.0f), std::array { floorDb, noiseShown.current, noiseAbove.current }, [this] (juce::Graphics& to) { paintNoiseFloor (to); });
+    still (stillThreshold, around (dbToY (threshold.current), 34.0f), std::array { threshold.current, proc.getThresholdDb(), lit.current, valueBelow.current },
+           [this] (juce::Graphics& to) { paintThreshold (to); });
+}
+
+void LevelView::paintScale (juce::Graphics& g) const
+{
+    const auto font = st::fonts::medium (type (12.0f));
+    g.setColour (st::Theme::get().textFaint);
+    for (float db = -12.0f; db > -rangeDb; db -= 12.0f)
+        style::textOn (g, juce::String ((int) db), font, scaleRight, dbToY (db) + u (4.0f), juce::Justification::right);
 }
 
 /** Whether the threshold runs through the noise floor's label where it normally is, below its line. */
@@ -350,43 +369,70 @@ void MeterView::tick (double dt)
     if (const auto v = visible(); v != shown) { shown = v; repaint(); }
 }
 
-void MeterView::paint (juce::Graphics& g)
+template <typename Fn>
+void MeterView::forEachBar (Fn&& fn) const
 {
-    const auto& t = st::Theme::get();
     const auto bars = barArea();
     const float width = u (6.0f);
-    auto yOf = [&] (float db) { return juce::jmap (juce::jlimit (-LevelView::rangeDb, 0.0f, db), -LevelView::rangeDb, 0.0f, bars.getBottom(), bars.getY()); };
-
-    auto draw = [&] (const Column& c, float drawnX, const char* name)
+    for (auto* c : { &in, &out })
     {
-        const float x = u (drawnX) - (float) getX();
-        for (int i = 0; i < c.channels; ++i)
-        {
-            const float left = c.channels > 1 ? x + u (i == 0 ? -8.0f : 2.0f) : x - 0.5f * width;
-            const auto slot = bars.withX (left).withWidth (width);
-            g.setColour (juce::Colours::black.withAlpha (0.42f));
-            g.fillRoundedRectangle (slot, 0.5f * width);
-            const float db = c.db[(size_t) i];
-            if (const auto fill = slot.withTop (yOf (db)); fill.getHeight() >= 1.0f)
-            {
-                if (db > 0.0f) g.setColour (t.danger);
-                else g.setGradientFill (juce::ColourGradient (t.spectrum.interpolatedWith (juce::Colours::white, 0.4f).withAlpha (0.9f), 0.0f, bars.getY(),
-                                                              t.textFaint.withAlpha (0.4f), 0.0f, bars.getBottom(), false));
-                g.fillRoundedRectangle (fill, juce::jmin (0.5f * width, 0.5f * fill.getHeight()));
-            }
-            if (c.hold > -LevelView::rangeDb)
-            {
-                g.setColour (c.hold > 0.0f ? t.danger : t.curve);
-                g.fillRoundedRectangle (juce::Rectangle<float> (width + u (2.0f), u (2.0f)).withCentre ({ left + 0.5f * width, yOf (c.hold) }), u (1.0f));
-            }
-        }
-        g.setColour (c.hold > 0.0f ? t.danger : t.silkInk);
-        style::textOn (g, c.hold > -99.0f ? juce::String (c.hold, 1) : juce::String ("-inf"), st::fonts::semibold (type (11.5f)), x, bars.getY() - u (13.0f));
-        g.setColour (t.textFaint);
-        style::textOn (g, name, st::fonts::semibold (type (12.0f)), x, bars.getBottom() + u (21.0f));
-    };
-    draw (in, 1180.0f, "In");
-    draw (out, 1244.0f, "Out");
+        const float x = u (c == &in ? 1180.0f : 1244.0f) - (float) getX();
+        for (int i = 0; i < c->channels; ++i)
+            fn (*c, (size_t) i, bars.withX (c->channels > 1 ? x + u (i == 0 ? -8.0f : 2.0f) : x - 0.5f * width).withWidth (width));
+    }
+}
+
+static float meterY (float db, juce::Rectangle<float> slot)
+{
+    return juce::jmap (juce::jlimit (-LevelView::rangeDb, 0.0f, db), -LevelView::rangeDb, 0.0f, slot.getBottom(), slot.getY());
+}
+
+void MeterView::paintSlots (juce::Graphics& g) const
+{
+    g.setColour (juce::Colours::black.withAlpha (0.42f));
+    forEachBar ([&] (const Column&, size_t, juce::Rectangle<float> slot) { g.fillRoundedRectangle (slot, 0.5f * slot.getWidth()); });
+    g.setColour (st::Theme::get().textFaint);
+    for (auto* c : { &in, &out })
+        style::textOn (g, c == &in ? "In" : "Out", st::fonts::semibold (type (12.0f)), u (c == &in ? 1180.0f : 1244.0f) - (float) getX(), barArea().getBottom() + u (21.0f));
+}
+
+void MeterView::paintBars (juce::Graphics& g) const
+{
+    const auto& t = st::Theme::get();
+    forEachBar ([&] (const Column& c, size_t i, juce::Rectangle<float> slot)
+    {
+        const float db = c.db[i];
+        const auto fill = slot.withTop (meterY (db, slot));
+        if (fill.getHeight() < 1.0f) return;
+        if (db > 0.0f) g.setColour (t.danger);
+        else g.setGradientFill (juce::ColourGradient (t.spectrum.interpolatedWith (juce::Colours::white, 0.4f).withAlpha (0.9f), 0.0f, slot.getY(),
+                                                      t.textFaint.withAlpha (0.4f), 0.0f, slot.getBottom(), false));
+        g.fillRoundedRectangle (fill, juce::jmin (0.5f * slot.getWidth(), 0.5f * fill.getHeight()));
+    });
+}
+
+void MeterView::paintHolds (juce::Graphics& g) const
+{
+    const auto& t = st::Theme::get();
+    forEachBar ([&] (const Column& c, size_t, juce::Rectangle<float> slot)
+    {
+        if (c.hold <= -LevelView::rangeDb) return;
+        g.setColour (c.hold > 0.0f ? t.danger : t.curve);
+        g.fillRoundedRectangle (juce::Rectangle<float> (slot.getWidth() + u (2.0f), u (2.0f)).withCentre ({ slot.getCentreX(), meterY (c.hold, slot) }), u (1.0f));
+    });
+    for (auto* c : { &in, &out })
+    {
+        g.setColour (c->hold > 0.0f ? t.danger : t.silkInk);
+        style::textOn (g, c->hold > -99.0f ? juce::String (c->hold, 1) : juce::String ("-inf"), st::fonts::semibold (type (11.5f)),
+                       u (c == &in ? 1180.0f : 1244.0f) - (float) getX(), barArea().getY() - u (13.0f));
+    }
+}
+
+void MeterView::paint (juce::Graphics& g)
+{
+    stillSlots.draw (g, *this, getLocalBounds(), { in.channels, out.channels }, [this] (juce::Graphics& to) { paintSlots (to); });
+    paintBars (g);
+    stillHolds.draw (g, *this, getLocalBounds(), { in.hold, out.hold, (float) in.channels, (float) out.channels }, [this] (juce::Graphics& to) { paintHolds (to); });
 }
 
 //==============================================================================
@@ -404,6 +450,11 @@ void DetectionView::tick()
 }
 
 void DetectionView::paint (juce::Graphics& g)
+{
+    still.draw (g, *this, getLocalBounds(), { light, shown }, [this] (juce::Graphics& to) { paintAll (to); });
+}
+
+void DetectionView::paintAll (juce::Graphics& g) const
 {
     const auto& t = st::Theme::get();
     const auto c = juce::Point<float> (u (76.0f), u (690.0f)) - getPosition().toFloat();
@@ -479,6 +530,11 @@ void ResponseView::paintScale (juce::Graphics& g, juce::Point<float> p)
 }
 
 void ResponseView::paint (juce::Graphics& g)
+{
+    still.draw (g, *this, getLocalBounds(), shown, [this] (juce::Graphics& to) { paintAll (to); });
+}
+
+void ResponseView::paintAll (juce::Graphics& g) const
 {
     const auto a = getLocalBounds().toFloat().reduced (margin).withSize (plotWidth, plotHeight);
     auto trace = [&] (float part)
