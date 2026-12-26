@@ -652,23 +652,28 @@ static void testStoredPictures()
             if (i % 2 == 0 || i > 56) picture (2.0f);
         }
         st::pumpMessages (0.03);           // (the header learns of a new preset by a message)
-        picture (2.0f);
-        picture (2.0f);
-        const auto kept = picture (2.0f);
-        picture (1.7f);                    // another pixel scale: everything that was kept is dropped
-        const auto anew = picture (2.0f);
-        const juce::Image::BitmapData a (kept, juce::Image::BitmapData::readOnly), b (anew, juce::Image::BitmapData::readOnly);
-        int most = 0, count = 0;
-        juce::Point<int> where;
-        for (int y = 0; y < a.height; ++y)
-            for (int x = 0; x < a.width; ++x)
-                for (int c = 0; c < 4; ++c)
-                {
-                    const int diff = std::abs ((int) a.getPixelPointer (x, y)[c] - (int) b.getPixelPointer (x, y)[c]);
-                    if (diff > 4) ++count;
-                    if (diff > most) { most = diff; where = { x / 2, y / 2 }; }
-                }
-        check (count == 0, "kept pictures are up to date after: " + after + " (" + juce::String (count) + " values differ, at most by " + juce::String (most) + " at " + where.toString() + ")");
+        for (const float scale : { 2.0f, 1.5f })   // first the pictures kept above; then a scale where parts lie on half a pixel
+        {
+            for (int i = 0; i < 2; ++i) picture (scale);
+            const auto kept = picture (scale);
+            picture (1.7f);                   // another pixel scale: everything that was kept is dropped
+            const auto anew = picture (scale);
+            const juce::Image::BitmapData a (kept, juce::Image::BitmapData::readOnly), b (anew, juce::Image::BitmapData::readOnly);
+            int most = 0, count = 0;
+            const int limit = scale < 2.0f ? 16 : 4;   // (there the dial's base is resampled, and a row halfway between two may round the other way)
+            juce::Point<int> where;
+            for (int y = 0; y < a.height; ++y)
+                for (int x = 0; x < a.width; ++x)
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const int diff = std::abs ((int) a.getPixelPointer (x, y)[c] - (int) b.getPixelPointer (x, y)[c]);
+                        if (diff > limit) ++count;
+                        if (diff > most) { most = diff; where = { (int) ((float) x / scale), (int) ((float) y / scale) }; }
+                    }
+            check (count == 0, "kept pictures are up to date after: " + after + " (" + juce::String (count) + " values differ at scale " + juce::String (scale, 1)
+                                   + ", at most by " + juce::String (most) + " at " + where.toString() + ")");
+        }
+        for (int i = 0; i < 2; ++i) picture (2.0f);   // kept again: the next change must not find an empty place
     };
     auto point = [] (juce::Component& c, juce::Point<float> at)
     {
