@@ -556,16 +556,22 @@ static void testEditor()
                 for (int i = 0; i < times; ++i) view.mouseWheelMove (e, { 0.0f, dy, reversed, inertial, inertial });
                 return getParam (*w.p, ids::threshold) + 50.0f;
             };
-            const float up = turn (0.2f, 1), down = turn (-0.02f, 1), reversed = turn (-0.2f, 1, 0, true), fine = turn (0.2f, 8, juce::ModifierKeys::shiftModifier), after = turn (0.2f, 5, 0, false, true);
+            constexpr float notch = 60.0f / 256.0f;     // what Windows sends, always
+           #if JUCE_WINDOWS
+            constexpr float slow = notch;               // (less is a piece of one there, from a touchpad)
+           #else
+            constexpr float slow = 0.02f;               // a wheel turned slowly: how much it is doesn't matter
+           #endif
+            const float up = turn (notch, 1), down = turn (-slow, 1), reversed = turn (-notch, 1, 0, true), fine = turn (notch, 8, juce::ModifierKeys::shiftModifier), after = turn (notch, 5, 0, false, true);
             check (std::abs (up - 0.2f) < 0.01f && std::abs (down + 0.2f) < 0.01f && std::abs (reversed - 0.2f) < 0.01f, "a notch on the threshold line is 0.2 dB: " + f1 (up) + ", " + f1 (down) + ", " + f1 (reversed));
             check (fine > 0.3f && fine < 0.9f && std::abs (after) < 0.01f, "the wheel with Shift: " + f1 (fine) + ", and nothing after the fingers have left: " + f1 (after));
-            const float far = turn (0.2f, 60);
+            const float far = turn (notch, 60);
             check (std::abs (far - 12.0f) < 0.05f, "60 notches move the line by " + f1 (far) + " dB");
             w.p->undoLastStep();
             check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f, "one turn of the wheel is one undo step");
             auto e = st::testing::mouseEvent (view, { 20.0f, view.handleBounds().getCentreY() + 40.0f });
             st::WheelTurn::endAny();
-            view.mouseWheelMove (e, { 0.0f, 0.2f, false, false, false });
+            view.mouseWheelMove (e, { 0.0f, notch, false, false, false });
             check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f, "beside the line the wheel does nothing");
         }
         {
