@@ -160,7 +160,9 @@ struct SnapshotApp : juce::JUCEApplicationBase
             { .name = "16_label_close", .stopAt = 5.35, .setup = set (ids::threshold, -54.0f) },
             { .name = "17_two_seconds", .stopAt = 5.35, .setup = seconds (2.0) },
             { .name = "18_sixteen_seconds", .stopAt = 5.35, .setup = seconds (16.0) },
-            { .name = "19_dial_typing", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed) { ed.getLevelView().onTypeThreshold(); } },
+            { .name = "19_dial_typing", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed) { ed.getDial().showTextEntry(); } },
+            { .name = "30_line_typing", .stopAt = 5.35, .afterOpen = [] (StDnEditor& ed) { st::testing::doubleClick (ed.getLevelView(), ed.getLevelView().handleBounds().getCentre()); } },
+            { .name = "31_line_typing_top", .stopAt = 5.35, .setup = set (ids::threshold, 0.0f), .afterOpen = [] (StDnEditor& ed) { st::testing::doubleClick (ed.getLevelView(), ed.getLevelView().handleBounds().getCentre()); } },
             { .name = "20_line_hover", .stopAt = 5.6, .afterOpen = [point] (StDnEditor& ed) { point (ed.getLevelView(), ed.getLevelView().handleBounds().getCentre()); } },
             { .name = "21_knob_hover", .stopAt = 5.6, .afterOpen = [point] (StDnEditor& ed)
                 { for (auto* k : ed.getKnobs()) point (*k, k->getDialBounds().getCentre()); } },

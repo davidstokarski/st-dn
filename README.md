@@ -32,7 +32,7 @@ or copy `ST DN.vst3` to `~/.vst3/`.
 1. Put ST DN first on the track, on the clean DI, in front of any amp or distortion.
 2. Stop playing for a moment and drag the threshold line just above the noise. What is turned down shows in purple.
 3. Set **Release** to the part: short for tight, palm-muted playing, long for notes that ring out.
-4. Click **Delta** to hear only what is taken away. You should hear noise, not notes.
+4. Hold **Delta** down to hear only what is taken away. You should hear noise, not notes.
 
 ## Controls
 
@@ -41,15 +41,16 @@ or copy `ST DN.vst3` to `~/.vst3/`.
 | **Threshold** | The level that separates the playing from the noise (-90 to 0 dB). Also the line in the display. |
 | **Strength** | How far the noise is turned down (0 to 100 %). At 0 % every sample passes unchanged. |
 | **Release** | How fast it closes after a note (1 to 300 ms). |
-| **Delta** | Plays what is removed. |
+| **Delta** | Plays what is removed. Click to switch it, or press and hold to listen until you let go. |
 
 - **It learns the noise.** Hum sits in the lows and hiss in the highs, so each stage gets a threshold of its own. ST DN learns
   the shape of the noise from what stays below the threshold and saves it with the session.
 - **Six stages**: one for the whole signal and five high shelves at 250 Hz, 600 Hz, 1.4 kHz, 3 kHz and 6 kHz, each with its own
   detector. A stage that has nothing to do passes the signal bit for bit.
 - **Pick attacks** open every stage at once, so the start of a note stays whole.
-- Gestures, as everywhere in the family: drag or turn the wheel to change, hold Shift for fine steps, double-click to type a value,
-  Cmd-click (Ctrl-click on Windows) to reset, right-click for the menu. After turning a dial the pointer is back where it was.
+- Gestures, as everywhere in the family, on the dials and anywhere along the threshold line: drag or turn the wheel to change, hold
+  Shift for fine steps, double-click to type a value, Cmd-click (Ctrl-click on Windows and Linux) or Option-click (Alt-click) to
+  reset, right-click for the menu. After turning a dial the pointer is back where it was.
 
 Factory presets for humbuckers, single coils, tight chugs, leads, clean tones and bass DI are a starting point: the threshold
 depends on your guitar and your input level, so check it first.

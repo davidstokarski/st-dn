@@ -243,7 +243,8 @@ FooterBar::FooterBar (StDnProcessor& p)
     : delta (p.param (ids::delta), &p.undoManager, "Delta", st::Theme::get().silkInk),
       bypass (p.param (ids::bypass), &p.undoManager, "Bypass", st::Theme::get().silkInkQuiet)
 {
-    delta.setTooltip ("Hear only what is being removed. If you hear guitar in it, lower the threshold.");
+    delta.setPressAndHold (true);
+    delta.setTooltip ("Hear only what is being removed. If you hear guitar in it, lower the threshold. Click to switch it, or press and hold to listen until you let go.");
     bypass.setTooltip ("Bypass (click-free)");
     speed.setDropdownArrow (true);
     speed.setFontHeight (type (14.5f));

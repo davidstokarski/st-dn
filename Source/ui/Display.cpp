@@ -83,11 +83,7 @@ void LiveReadout::tick (double dt)
 LevelView::LevelView (StDnProcessor& p) : proc (p), reader (p.getDenoiser().history, 4096, 600.0f)
 {
     setTooltip ("White is what you hear, purple is the noise that is taken away. Drag the threshold just above the noise, below your quietest note. Double-click it to type a value, "
-#if JUCE_MAC
-                "Cmd-click to reset.");
-#else
-                "Ctrl-click to reset.");
-#endif
+                + juce::String (st::platform::kCmdKey) + "-click to reset, right-click for its menu.");
     threshold.snap (proc.getThresholdDb());
     valueBelow.snap (dbToY (threshold.current) < plotTop + u (12.0f) ? 1.0f : 0.0f);
 }
@@ -176,7 +172,7 @@ void LevelView::paint (juce::Graphics& g)
     auto around = [&all] (float y, float reach) { return juce::Rectangle<float> (0.0f, y - reach, (float) all.getWidth(), 2.0f * reach).getSmallestIntegerContainer(); };
     still (stillScale, all.withLeft ((int) liveX), scaleRight, [this] (juce::Graphics& to) { paintScale (to); });
     still (stillFloor, around (dbToY (floorDb), 26.0f), std::array { floorDb, noiseShown.current, noiseAbove.current }, [this] (juce::Graphics& to) { paintNoiseFloor (to); });
-    still (stillThreshold, around (dbToY (threshold.current), 34.0f), std::array { threshold.current, proc.getThresholdDb(), lit.current, valueBelow.current },
+    still (stillThreshold, around (dbToY (threshold.current), 34.0f), std::array { threshold.current, proc.getThresholdDb(), lit.current, valueBelow.current + (entry.isOpen() ? 2.0f : 0.0f) },
            [this] (juce::Graphics& to) { paintThreshold (to); });
 }
 
@@ -238,6 +234,7 @@ void LevelView::paintThreshold (juce::Graphics& g)
     g.setGradientFill (acrossPlot (style::accentInk (0.25f).withAlpha (0.75f + 0.25f * lit)));
     g.fillRect (juce::Rectangle<float> (0.0f, y - 0.5f * thick, liveX, thick));
     paintPill (g, handleBounds(), lit);
+    if (entry.isOpen()) return;         // the value is being typed there
 
     const auto text = st::params::formatDb (proc.getThresholdDb(), 1, true, false);
     if (text != valueText)
@@ -259,6 +256,32 @@ void LevelView::paintThreshold (juce::Graphics& g)
     g.fillPath (valueGlyphs, place);
 }
 
+/** Where the value stands, beside the pill. */
+juce::Rectangle<int> LevelView::valueArea() const
+{
+    const float away = valueFromPill + u (6.0f);
+    return juce::Rectangle<float> (62.0f, 18.0f).withCentre ({ pillX, dbToY (threshold.current) + (valueBelow.target > 0.5f ? away : -away) }).toNearestInt();
+}
+
+void LevelView::typeThreshold()
+{
+    auto& p = proc.param (ids::threshold);
+    entry.open (*this, valueArea(), p.getCurrentValueAsText(), [this, &p] (const juce::String& text)
+    {
+        if (const auto v = st::params::readValue (p, text)) setAsStep (p.convertFrom0to1 (*v));
+    });
+    repaintPlot();
+}
+
+void LevelView::beginThreshold()
+{
+    st::WheelTurn::endAny();
+    st::ValueEntry::closeAny();
+    proc.undoManager.takeValues();      // what changed until now belongs to the step before
+    proc.undoManager.beginNewTransaction();
+    proc.param (ids::threshold).beginChangeGesture();
+}
+
 void LevelView::setThreshold (float db)
 {
     auto& p = proc.param (ids::threshold);
@@ -273,6 +296,14 @@ void LevelView::endThreshold()
     st::gesture::nameStep (p, &proc.undoManager);
 }
 
+/** A reset or a typed value. */
+void LevelView::setAsStep (float db)
+{
+    beginThreshold();
+    setThreshold (db);
+    endThreshold();
+}
+
 void LevelView::mouseMove (const juce::MouseEvent& e)
 {
     hover = hits (e.position);   // tick() eases to it
@@ -283,18 +314,15 @@ void LevelView::mouseExit (const juce::MouseEvent&) { hover = false; }
 
 void LevelView::mouseDown (const juce::MouseEvent& e)
 {
-    if (! hits (e.position) || e.mods.isPopupMenu()) return;
-    st::WheelTurn::endAny();
-    st::ValueEntry::closeAny();
-    proc.undoManager.takeValues();      // what changed until now belongs to the step before
-    proc.undoManager.beginNewTransaction();
-    proc.param (ids::threshold).beginChangeGesture();
-    if (e.mods.isAltDown() || e.mods.isCommandDown())   // the knobs' reset
+    if (! hits (e.position) || (entry.isOpen() && e.getNumberOfClicks() > 2)) return;     // (the double-click that opened the field goes on)
+    if (e.mods.isPopupMenu())
     {
-        setThreshold (limits::thresholdDefault);
-        endThreshold();
+        st::showParameterMenu (*this, proc.param (ids::threshold), [this] { setAsStep (limits::thresholdDefault); },
+                               [this] (juce::PopupMenu& m) { m.addItem ("Enter value...", [this] { typeThreshold(); }); });
         return;
     }
+    if (e.mods.isAltDown() || e.mods.isCommandDown()) { setAsStep (limits::thresholdDefault); return; }   // the knobs' reset
+    beginThreshold();
     dragging = true;
     dragStartDb = proc.getThresholdDb();
     trail.begin (e);
@@ -315,7 +343,7 @@ void LevelView::mouseUp (const juce::MouseEvent&)
 void LevelView::mouseDoubleClick (const juce::MouseEvent& e)
 {
     if (e.mods.isPopupMenu() || e.mods.isCommandDown() || e.mods.isAltDown() || ! hits (e.position)) return;
-    if (onTypeThreshold) onTypeThreshold();
+    typeThreshold();
 }
 
 void LevelView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)

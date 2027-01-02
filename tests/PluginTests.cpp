@@ -438,9 +438,8 @@ static void testEditor()
         check (tried == 3, "three knobs in the window, found " + juce::String (tried));
         st::testing::checkCard (*w.p, [] (bool ok, const juce::String& what) { check (ok, what); });
 
-        // the threshold line: Cmd- and Alt-click reset anywhere on it, a double-click types on the centre dial
+        // the threshold line: Cmd- and Alt-click reset anywhere on it, a double-click types beside its pill
         auto& view = w.ed.getLevelView();
-        auto& dial = w.ed.getDial();
         auto& threshold = w.p->param (ids::threshold);
         for (float x : { 20.0f, view.handleBounds().getCentreX() })
         {
@@ -454,15 +453,63 @@ static void testEditor()
             setParam (*w.p, ids::threshold, -31.0f);
             st::testing::doubleClick (view, at());
             check (std::abs (getParam (*w.p, ids::threshold) + 31.0f) < 0.06f, "threshold line: a double-click changes nothing");
-            auto* field = st::testing::openField (dial);
-            check (field != nullptr, "threshold line: a double-click opens the text field on the dial");
+            view.mouseDown (st::testing::mouseEvent (view, at(), 3));
+            view.mouseUp (st::testing::mouseEvent (view, at(), 3));
+            auto* field = st::testing::openField (view);
+            check (field != nullptr, "threshold line: a double-click opens a text field, and a third click leaves it open");
             if (field != nullptr)
             {
-                check (dial.getLocalBounds().contains (field->getBounds()) && std::abs (field->getBounds().getCentreX() - (int) ThresholdDial::middleX) <= 1, "the field is in the middle of the dial");
+                const auto pill = view.handleBounds();
+                check (view.getLocalBounds().contains (field->getBounds()) && std::abs ((float) field->getBounds().getCentreX() - pill.getCentreX()) <= 1.0f
+                           && std::abs ((float) field->getBounds().getBottom() - pill.getY()) < 2.5f, "the field is where the value stands");
                 field->setText ("-42.5", false);
                 if (field->onReturnKey) field->onReturnKey();
                 check (std::abs (getParam (*w.p, ids::threshold) + 42.5f) < 0.06f, "threshold line: the typed value is set");
+                check (w.p->undoManager.getUndoDescription() == "Threshold  -42.5 dB", "as a step of its own: " + w.p->undoManager.getUndoDescription());
+                st::pumpMessages (0.02);
+                check (st::testing::openField (view) == nullptr, "and the field is gone");
             }
+            st::testing::checkUntouchedField (view, at(), threshold, [] (bool ok, const juce::String& what) { check (ok, what); });
+            st::pumpMessages (0.02);
+        }
+        for (float db : { limits::thresholdMin, limits::thresholdMax })
+        {
+            setParam (*w.p, ids::threshold, db);
+            w.ed.stepFrame (1.0);
+            st::testing::doubleClick (view, view.handleBounds().getCentre());
+            auto* field = st::testing::openField (view);
+            check (field != nullptr && view.getLocalBounds().contains (field->getBounds()) && ! field->getBounds().toFloat().reduced (2.0f).intersects (view.handleBounds()), "the field has room at " + f1 (db) + " dB");
+            if (field != nullptr) field->onEscapeKey();
+            st::pumpMessages (0.02);
+        }
+
+        // Delta: a click switches it, held down it only listens
+        auto& delta = w.p->param (ids::delta);
+        juce::Component* chip = nullptr;
+        const std::function<void (juce::Component&)> find = [&] (juce::Component& c)
+        {
+            if (auto* t = dynamic_cast<st::ToggleChip*> (&c); t != nullptr && &t->getParameter() == &delta) chip = t;
+            for (auto* child : c.getChildren()) find (*child);
+        };
+        find (w.ed);
+        check (chip != nullptr, "Delta is in the window");
+        if (chip != nullptr)
+        {
+            const auto e = st::testing::mouseEvent (*chip, chip->getLocalBounds().toFloat().getCentre());
+            w.p->undoManager.takeValues();
+            w.p->undoManager.clearUndoHistory();
+            chip->mouseDown (e);
+            const bool heard = delta.getValue() > 0.5f;
+            juce::Thread::sleep (400);
+            chip->mouseUp (e);
+            check (heard && delta.getValue() < 0.5f && ! w.p->undoManager.canUndo(), "Delta held down: on until it is released, which is no undo step");
+            chip->mouseDown (e);
+            chip->mouseUp (e);
+            check (delta.getValue() > 0.5f && w.p->undoManager.canUndo(), "a click leaves it on");
+            chip->mouseDown (e);
+            juce::Thread::sleep (400);
+            chip->mouseUp (e);
+            check (delta.getValue() < 0.5f, "held while it is on: off afterwards");
         }
 
         // dragging: one dB per dB on the scale, Shift is five times finer, the ends hold
@@ -563,6 +610,32 @@ static void testEditor()
             check (juce::exactlyEqual (strength, getParam (*w.p, ids::strength)) && juce::exactlyEqual (release, getParam (*w.p, ids::release)), "no knob has moved");
             w.ed.removeFromDesktop();
         }
+    }
+    {
+        // a right-click on the line asks for the threshold's menu and moves nothing (the window goes before a menu could open)
+        struct Host : juce::AudioProcessorEditorHostContext
+        {
+            std::unique_ptr<juce::HostProvidedContextMenu> getContextMenuForParameter (const juce::AudioProcessorParameter* p) const override { asked.add (p); return {}; }
+            mutable juce::Array<const juce::AudioProcessorParameter*> asked;
+        } host;
+        Window w ({}, playing());
+        w.ed.setHostContext (&host);
+        auto& view = w.ed.getLevelView();
+        const float before = getParam (*w.p, ids::threshold);
+        auto press = [&] (juce::Point<float> at)
+        {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(), at, juce::ModifierKeys::rightButtonModifier, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &view, &view, now, at, now, 1, false);
+            view.mouseDown (e);
+            view.mouseDrag (e.withNewPosition (at.translated (0.0f, 30.0f)));
+            view.mouseUp (e);
+        };
+        const auto pill = view.handleBounds().getCentre();
+        press (pill);
+        press ({ 20.0f, pill.y });
+        check (host.asked.size() == 2 && host.asked[0] == &w.p->param (ids::threshold) && host.asked[1] == host.asked[0], "a right-click on the threshold line opens the threshold's menu");
+        press ({ 20.0f, pill.y + 40.0f });
+        check (host.asked.size() == 2 && juce::exactlyEqual (getParam (*w.p, ids::threshold), before) && ! w.p->undoManager.canUndo(), "beside it nothing, and nothing has moved");
     }
     // the host hears as many ends of a gesture as beginnings, also if the window closes in the middle of a drag
     for (int how : { 0, 1, 2 })

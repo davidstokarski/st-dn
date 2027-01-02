@@ -34,8 +34,6 @@ StDnEditor::StDnEditor (StDnProcessor& p)
     footer.setBufferedToImage (true);
     header.setBufferedToImage (true);
 
-    levels.onTypeThreshold = [this] { dial.showTextEntry(); };
-
     const auto seconds = (float) (double) proc.uiState.getProperty ("displaySeconds", 4.0);
     levels.setSeconds (seconds);
     footer.setSeconds (seconds);

@@ -58,8 +58,6 @@ public:
     void tick (double dt);
     void setSeconds (float s) { seconds = s; repaintPlot(); }
 
-    /** Double-click on the threshold: the owner opens a text field for it (on the centre dial). */
-    std::function<void()> onTypeThreshold;
     /** The threshold's pill handle. */
     juce::Rectangle<float> handleBounds() const;
 
@@ -88,6 +86,7 @@ private:
     float dragStartDb = 0.0f;
     st::PointerTrail trail;
     st::WheelTurn wheel;
+    st::ValueEntry entry;
 
     juce::String valueText;             // the threshold's value as outlines (it has a dark edge, so it reads on anything)
     juce::Path valueGlyphs, valueEdge;
@@ -99,7 +98,11 @@ private:
 
     float dbToY (float db) const;
     bool hits (juce::Point<float>) const;
+    juce::Rectangle<int> valueArea() const;
+    void typeThreshold();
+    void beginThreshold();
     void setThreshold (float db);
+    void setAsStep (float db);
     void showThreshold() { threshold.snap (proc.getThresholdDb()); repaintPlot(); }
     void endThreshold();
     void repaintPlot();
