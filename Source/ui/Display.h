@@ -53,6 +53,7 @@ public:
     static constexpr float rangeDb = 96.0f;
 
     explicit LevelView (StDnProcessor&);
+    ~LevelView() override { if (dragging) endThreshold(); }     // (the window can close in the middle of a drag)
 
     void tick (double dt);
     void setSeconds (float s) { seconds = s; repaintPlot(); }

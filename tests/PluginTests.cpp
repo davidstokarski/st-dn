@@ -521,6 +521,76 @@ static void testEditor()
             view.mouseWheelMove (e, { 0.0f, 0.2f, false, false, false });
             check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f, "beside the line the wheel does nothing");
         }
+        {
+            // the wheel as it comes from the system: after every event JUCE reports the resting mouse once more, and the line leaves it behind
+            w.ed.setVisible (true);
+            w.ed.addToDesktop (juce::ComponentPeer::windowIsTemporary);
+            auto turn = [&] (juce::Point<float> at, int notches, int mods = 0, float dy = 0.25f)
+            {
+                const juce::ScopedValueSetter<juce::ModifierKeys> keys (juce::ModifierKeys::currentModifiers, juce::ModifierKeys (mods));
+                const auto place = w.ed.getLocalPoint (&view, at);
+                for (int i = 0; i < notches; ++i)
+                {
+                    const auto shaken = place.translated ((float) (i % 3) - 1.0f, 0.0f);       // a hand is never quite still
+                    w.ed.getPeer()->handleMouseWheel (juce::MouseInputSource::InputSourceType::mouse, shaken, juce::Time::currentTimeMillis(), { 0.0f, dy, false, false, false });
+                    st::pumpMessages (0.005);
+                    w.ed.stepFrame (1.0 / 60.0);
+                }
+                return getParam (*w.p, ids::threshold);
+            };
+            const float strength = getParam (*w.p, ids::strength), release = getParam (*w.p, ids::release);
+            for (float x : { 20.0f, view.handleBounds().getCentreX() })
+                for (auto [mods, db] : { std::pair { 0, 12.0f }, std::pair { (int) juce::ModifierKeys::commandModifier, 12.0f }, std::pair { (int) juce::ModifierKeys::altModifier, 12.0f },
+                                         std::pair { (int) juce::ModifierKeys::shiftModifier, 6.0f } })      // (its own steps are 0.1 dB, and a notch always moves it)
+                    for (float way : { 1.0f, -1.0f })
+                    {
+                        setParam (*w.p, ids::threshold, -50.0f);
+                        w.ed.stepFrame (1.0);
+                        w.p->undoManager.clearUndoHistory();
+                        st::WheelTurn::endAny();
+                        const juce::Point<float> at { x, view.handleBounds().getCentreY() };
+                        const float to = turn (at, 60, mods, 0.25f * way);
+                        check (std::abs (to + 50.0f - way * db) < 0.06f, "60 notches under a resting mouse, keys " + juce::String (mods) + ": " + f1 (to));
+                        w.p->undoLastStep();
+                        check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f && ! w.p->undoManager.canUndo(), "one undo step");
+                    }
+            setParam (*w.p, ids::threshold, -50.0f);
+            w.ed.stepFrame (1.0);
+            st::WheelTurn::endAny();
+            const auto from = juce::Point<float> (200.0f, view.handleBounds().getCentreY());
+            const float up = turn (from, 20), beside = turn (from.translated (0.0f, 30.0f), 3), again = turn ({ 200.0f, view.handleBounds().getCentreY() }, 1);
+            check (std::abs (up + 46.0f) < 0.06f && std::abs (beside - up) < 0.01f && std::abs (again - up - 0.2f) < 0.01f, "the pointer moves away: nothing; back on the line: at once (" + f1 (up) + ", " + f1 (beside) + ", " + f1 (again) + ")");
+            check (juce::exactlyEqual (strength, getParam (*w.p, ids::strength)) && juce::exactlyEqual (release, getParam (*w.p, ids::release)), "no knob has moved");
+            w.ed.removeFromDesktop();
+        }
+    }
+    // the host hears as many ends of a gesture as beginnings, also if the window closes in the middle of a drag
+    for (int how : { 0, 1, 2 })
+    {
+        Window w ({}, playing());
+        struct Heard : juce::AudioProcessorListener
+        {
+            void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+            void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override {}
+            void audioProcessorParameterChangeGestureBegin (juce::AudioProcessor*, int) override { ++begun; }
+            void audioProcessorParameterChangeGestureEnd (juce::AudioProcessor*, int) override { ++ended; }
+            int begun = 0, ended = 0;
+        } heard;
+        w.p->addListener (&heard);
+        auto& view = w.ed.getLevelView();
+        const auto at = view.handleBounds().getCentre();
+        if (how == 2) st::testing::click (view, at, juce::ModifierKeys::commandModifier);
+        else
+        {
+            view.mouseDown (st::testing::mouseEvent (view, at));
+            for (int i = 1; i < 10; ++i) view.mouseDrag (st::testing::mouseEvent (view, at.translated (0.0f, (float) -i)));
+            check (heard.begun == 1 && heard.ended == 0, "the line is held");
+            if (how == 0) view.mouseUp (st::testing::mouseEvent (view, at.translated (0.0f, -9.0f)));
+            else w.owned.reset();
+        }
+        check (heard.begun == 1 && heard.ended == 1, juce::String (how == 0 ? "a drag of the line" : how == 1 ? "the window closes during a drag of the line" : "a reset of the line") + ": "
+                   + juce::String (heard.begun) + " gesture begun, " + juce::String (heard.ended) + " ended");
+        w.p->removeListener (&heard);
     }
     {
         // the word and the number take turns calmly, also while the threshold sits right in the noise
