@@ -48,8 +48,8 @@ or copy `ST DN.vst3` to `~/.vst3/`.
 - **Six stages**: one for the whole signal and five high shelves at 250 Hz, 600 Hz, 1.4 kHz, 3 kHz and 6 kHz, each with its own
   detector. A stage that has nothing to do passes the signal bit for bit.
 - **Pick attacks** open every stage at once, so the start of a note stays whole.
-- Gestures, as everywhere in the family: drag to change, Shift to drag finely, double-click to type a value, Cmd-click
-  (Ctrl-click on Windows) to reset, right-click for the menu.
+- Gestures, as everywhere in the family: drag or turn the wheel to change, hold Shift for fine steps, double-click to type a value,
+  Cmd-click (Ctrl-click on Windows) to reset, right-click for the menu. After turning a dial the pointer is back where it was.
 
 Factory presets for humbuckers, single coils, tight chugs, leads, clean tones and bass DI are a starting point: the threshold
 depends on your guitar and your input level, so check it first.

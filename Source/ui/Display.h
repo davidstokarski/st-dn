@@ -45,8 +45,8 @@ private:
 //==============================================================================
 /** The main display (see LevelRaster): the DI scrolling by on a dB scale. White above the threshold is what you hear,
     purple below it is the noise that is taken away. The threshold is a line you drag (anywhere along it, or by its
-    pill handle): double-click types a value, Cmd / Ctrl / Alt-click resets, like a knob. The learned noise floor is a
-    dotted line. The background is transparent. */
+    pill handle): Shift drags finely, the wheel turns it, double-click types a value, Cmd / Ctrl / Alt-click resets, like
+    a knob. The learned noise floor is a dotted line. The background is transparent. */
 class LevelView : public juce::Component, public juce::SettableTooltipClient
 {
 public:
@@ -83,8 +83,10 @@ private:
     st::Animated threshold;             // glides when a preset or automation moves it
     st::Animated lit, valueBelow, noiseAbove, noiseShown;
     float seconds = 4.0f, floorDb = -120.0f;
-    bool hover = false, dragging = false;
-    float dragDb = 0.0f, lastY = 0.0f;
+    bool hover = false, dragging = false, wheelOnLine = false;
+    float dragStartDb = 0.0f;
+    st::PointerTrail trail;
+    st::WheelTurn wheel;
 
     juce::String valueText;             // the threshold's value as outlines (it has a dark edge, so it reads on anything)
     juce::Path valueGlyphs, valueEdge;
@@ -97,6 +99,8 @@ private:
     float dbToY (float db) const;
     bool hits (juce::Point<float>) const;
     void setThreshold (float db);
+    void showThreshold() { threshold.snap (proc.getThresholdDb()); repaintPlot(); }
+    void endThreshold();
     void repaintPlot();
     juce::ColourGradient acrossPlot (juce::Colour) const;
     bool noiseLabelCrossed() const;

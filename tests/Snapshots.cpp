@@ -191,6 +191,11 @@ struct SnapshotApp : juce::JUCEApplicationBase
         // --only <text>: just the pictures with that in their name
         if (snapshotOnly.isNotEmpty())
             std::erase_if (snap->jobs, [] (const Job& j) { return ! j.name.contains (snapshotOnly); });
+        if (snap->jobs.empty())
+        {
+            std::cout << "no picture with \"" << snapshotOnly << "\" in its name" << std::endl;
+            std::_Exit (2);
+        }
         snap->startTimerHz (60);
     }
 };

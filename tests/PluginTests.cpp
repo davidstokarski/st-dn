@@ -483,6 +483,44 @@ static void testEditor()
         check (std::abs (getParam (*w.p, ids::threshold) - limits::thresholdMax) < 0.01f, "threshold drag stops at the top");
         drag (-50.0f, 2000.0f, 0);
         check (std::abs (getParam (*w.p, ids::threshold) - limits::thresholdMin) < 0.01f, "threshold drag stops at the bottom");
+        {
+            // Shift in the middle of a drag: no jump, and the drag is one undo step
+            setParam (*w.p, ids::threshold, -50.0f);
+            w.ed.stepFrame (1.0);
+            const auto start = view.handleBounds().getCentre();
+            auto move = [&] (float dy, int mods) { view.mouseDrag (st::testing::mouseEvent (view, start.translated (0.0f, dy), 1, mods)); return getParam (*w.p, ids::threshold); };
+            view.mouseDown (st::testing::mouseEvent (view, start));
+            const float before = move (-40.0f, 0), held = move (-40.0f, juce::ModifierKeys::shiftModifier), further = move (-80.0f, juce::ModifierKeys::shiftModifier);
+            check (std::abs (held - before) < 0.01f && std::abs (further - held - 0.2f * coarse) < 0.11f, "Shift in the middle of a drag: " + f1 (before) + ", " + f1 (held) + ", " + f1 (further));
+            view.mouseUp (st::testing::mouseEvent (view, start.translated (0.0f, -80.0f)));
+            check (w.p->undoManager.getUndoDescription().startsWith ("Threshold  -"), "the step says what it set: " + w.p->undoManager.getUndoDescription());
+            w.p->undoLastStep();
+            check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f, "a drag is one undo step");
+        }
+        {
+            // the wheel: 0.2 dB a notch, as far as it turns although the line leaves the pointer behind, and one undo step
+            auto turn = [&] (float dy, int times, int mods = 0, bool reversed = false, bool inertial = false)
+            {
+                setParam (*w.p, ids::threshold, -50.0f);
+                w.ed.stepFrame (1.0);
+                w.p->undoManager.clearUndoHistory();
+                st::WheelTurn::endAny();
+                const auto e = st::testing::mouseEvent (view, view.handleBounds().getCentre(), 1, mods);
+                for (int i = 0; i < times; ++i) view.mouseWheelMove (e, { 0.0f, dy, reversed, inertial, inertial });
+                return getParam (*w.p, ids::threshold) + 50.0f;
+            };
+            const float up = turn (0.2f, 1), down = turn (-0.02f, 1), reversed = turn (-0.2f, 1, 0, true), fine = turn (0.2f, 8, juce::ModifierKeys::shiftModifier), after = turn (0.2f, 5, 0, false, true);
+            check (std::abs (up - 0.2f) < 0.01f && std::abs (down + 0.2f) < 0.01f && std::abs (reversed - 0.2f) < 0.01f, "a notch on the threshold line is 0.2 dB: " + f1 (up) + ", " + f1 (down) + ", " + f1 (reversed));
+            check (fine > 0.3f && fine < 0.9f && std::abs (after) < 0.01f, "the wheel with Shift: " + f1 (fine) + ", and nothing after the fingers have left: " + f1 (after));
+            const float far = turn (0.2f, 60);
+            check (std::abs (far - 12.0f) < 0.05f, "60 notches move the line by " + f1 (far) + " dB");
+            w.p->undoLastStep();
+            check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f, "one turn of the wheel is one undo step");
+            auto e = st::testing::mouseEvent (view, { 20.0f, view.handleBounds().getCentreY() + 40.0f });
+            st::WheelTurn::endAny();
+            view.mouseWheelMove (e, { 0.0f, 0.2f, false, false, false });
+            check (std::abs (getParam (*w.p, ids::threshold) + 50.0f) < 0.01f, "beside the line the wheel does nothing");
+        }
     }
     {
         // the word and the number take turns calmly, also while the threshold sits right in the noise

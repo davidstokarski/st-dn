@@ -263,8 +263,14 @@ void LevelView::setThreshold (float db)
 {
     auto& p = proc.param (ids::threshold);
     p.setValueNotifyingHost (p.convertTo0to1 (juce::jlimit (limits::thresholdMin, limits::thresholdMax, db)));
-    threshold.snap (proc.getThresholdDb());
-    repaintPlot();
+    showThreshold();
+}
+
+void LevelView::endThreshold()
+{
+    auto& p = proc.param (ids::threshold);
+    p.endChangeGesture();
+    st::gesture::nameStep (p, &proc.undoManager);
 }
 
 void LevelView::mouseMove (const juce::MouseEvent& e)
@@ -278,35 +284,32 @@ void LevelView::mouseExit (const juce::MouseEvent&) { hover = false; }
 void LevelView::mouseDown (const juce::MouseEvent& e)
 {
     if (! hits (e.position) || e.mods.isPopupMenu()) return;
-    auto& p = proc.param (ids::threshold);
-    proc.undoManager.beginNewTransaction ("Threshold");
-    p.beginChangeGesture();
+    st::WheelTurn::endAny();
+    st::ValueEntry::closeAny();
+    proc.undoManager.takeValues();      // what changed until now belongs to the step before
+    proc.undoManager.beginNewTransaction();
+    proc.param (ids::threshold).beginChangeGesture();
     if (e.mods.isAltDown() || e.mods.isCommandDown())   // the knobs' reset
     {
         setThreshold (limits::thresholdDefault);
-        p.endChangeGesture();
+        endThreshold();
         return;
     }
     dragging = true;
-    dragDb = proc.getThresholdDb();
-    lastY = e.position.y;
+    dragStartDb = proc.getThresholdDb();
+    trail.begin (e);
 }
 
 void LevelView::mouseDrag (const juce::MouseEvent& e)
 {
-    if (! dragging) return;
-    const float dbPerPixel = (e.mods.isShiftDown() ? 0.2f : 1.0f) / pxPerDb;
-    dragDb = juce::jlimit (limits::thresholdMin, limits::thresholdMax, dragDb - (e.position.y - lastY) * dbPerPixel);
-    lastY = e.position.y;
-    setThreshold (dragDb);
+    if (dragging) setThreshold (dragStartDb - trail.move (e).y / pxPerDb);
 }
 
 void LevelView::mouseUp (const juce::MouseEvent&)
 {
     if (! dragging) return;
     dragging = false;
-    proc.param (ids::threshold).endChangeGesture();
-    proc.undoManager.setCurrentTransactionName ("Threshold  " + st::params::formatDb (proc.getThresholdDb(), 1, true, false));
+    endThreshold();
 }
 
 void LevelView::mouseDoubleClick (const juce::MouseEvent& e)
@@ -317,11 +320,9 @@ void LevelView::mouseDoubleClick (const juce::MouseEvent& e)
 
 void LevelView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
-    if (! hits (e.position) || dragging) return;
-    auto& p = proc.param (ids::threshold);
-    p.beginChangeGesture();
-    setThreshold (proc.getThresholdDb() + (w.deltaY > 0.0f ? 0.5f : -0.5f));
-    p.endChangeGesture();
+    if (dragging) return;
+    if (! wheel.goesOn (e)) wheelOnLine = hits (e.position);
+    if (wheelOnLine && wheel.turn (proc.param (ids::threshold), &proc.undoManager, e, w)) showThreshold();
 }
 
 //==============================================================================
